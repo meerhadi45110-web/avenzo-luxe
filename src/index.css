@@ -1,0 +1,88 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --avenzo-black: #101010;
+    --avenzo-gold: #D6AD55;
+    --avenzo-gold-hover: #C29940;
+    --avenzo-white: #FFFFFF;
+    --avenzo-charcoal: #242424;
+    --avenzo-ivory: #F7F4ED;
+    --avenzo-hairline: rgba(16, 16, 16, 0.09);
+  }
+
+  html {
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    scroll-behavior: smooth;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: 'Playfair Display', Georgia, serif;
+  }
+
+  button, .font-product {
+    font-family: 'Montserrat', -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+
+  .font-mono-tabular {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  [lang="ur"], [lang="sd"], [dir="rtl"] {
+    font-family: 'Noto Nastaliq Urdu', 'Noto Sans Arabic', 'Inter', sans-serif;
+  }
+
+  [lang="ar"] {
+    font-family: 'Noto Sans Arabic', 'Inter', sans-serif;
+  }
+
+  /* Complete product & gallery images without cropping/zooming */
+  .product-image,
+  .product-card img,
+  .gallery-image,
+  .lightbox-image,
+  [data-product-image] {
+    width: 100%;
+    height: 100%;
+    object-fit: contain !important;
+    background-color: var(--avenzo-ivory);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+.product-image,
+.product-card img,
+.gallery-image,
+.lightbox-image,
+[data-product-image],
+[data-product-image] img,
+.product-card:hover img {
+  transform: none !important;
+  scale: 1 !important;
+  object-fit: contain !important;
+  max-width: 100% !important;
+  max-height: 100% !important;
+}
+img,
+img:hover,
+a:hover img,
+button:hover img,
+div:hover > img,
+.group:hover img {
+  transform: none !important;
+  scale: 1 !important;
+  object-fit: contain !important;
+  max-width: 100% !important;
+  max-height: 100% !important;
+}

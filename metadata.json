@@ -1,0 +1,6 @@
+{
+  "name": "AVENZO LUXE",
+  "description": "AVENZO LUXE — Beyond Luxury. Beyond Style. Premium multi-category international e-commerce platform with unified backend API, dual-owner admin governance, supplier network, and six specialized AI assistants.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
