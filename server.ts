@@ -18,91 +18,6 @@ import {
 
 initDatabase();
 
-// Safe migration: ensure supplier_sku exists for admin-only original supplier codes
-try {
-  db.exec(`ALTER TABLE products ADD COLUMN supplier_sku TEXT DEFAULT ''`);
-} catch {
-  // Column already exists
-}
-
-function getNextAvzSku(): string {
-  const rows = db.prepare('SELECT sku FROM products').all() as Array<{ sku: string }>;
-  let maxNum = 0;
-  for (const r of rows) {
-    const m = /^AVZ(\d+)$/i.exec(String(r.sku || '').trim());
-    if (m) {
-      const n = Number(m[1]);
-      if (n > maxNum) maxNum = n;
-    }
-  }
-  return `AVZ${String(maxNum + 1).padStart(4, '0')}`;
-}
-
-function normalizeStoreAndSupplierSku(
-  rawSku: unknown,
-  rawSupplierSku: unknown,
-  fallbackExistingSku?: string
-): {
-  sku: string;
-  supplier_sku: string;
-} {
-  const cleanSku = String(rawSku || '').trim().toUpperCase();
-  const cleanSupplier = String(rawSupplierSku || '').trim().toUpperCase();
-  const existing = String(fallbackExistingSku || '').trim().toUpperCase();
-
-  if (!cleanSku || /^MZ\d+/i.test(cleanSku)) {
-    const orig = cleanSupplier || cleanSku || (/^MZ\d+/i.test(existing) ? existing : '');
-    const storeCode = /^AVZ\d+$/i.test(existing) ? existing : getNextAvzSku();
-    return {
-      sku: storeCode,
-      supplier_sku: orig,
-    };
-  }
-
-  return {
-    sku: cleanSku,
-    supplier_sku: cleanSupplier,
-  };
-}
-
-// One-time cleanup: move existing supplier codes (like MZ...) into supplier_sku and assign AVZ0001, AVZ0002... as store SKU
-try {
-  const existingProducts = db
-    .prepare('SELECT id, sku, supplier_sku FROM products ORDER BY id ASC')
-    .all() as Array<{ id: number; sku: string; supplier_sku: string | null }>;
-
-  let counter = 1;
-  const usedSkus = new Set(existingProducts.map((p) => String(p.sku || '').trim().toUpperCase()));
-
-  const updateSkuStmt = db.prepare('UPDATE products SET sku = ?, supplier_sku = ? WHERE id = ?');
-  const migrateAllSkus = db.transaction(() => {
-    for (const p of existingProducts) {
-      const currentSku = String(p.sku || '').trim().toUpperCase();
-      const currentSupplier = String(p.supplier_sku || '').trim().toUpperCase();
-
-      if (/^AVZ\d+$/i.test(currentSku)) {
-        continue;
-      }
-
-      if (/^MZ\d+/i.test(currentSku) || !/^AVENZOLUXE\d+$/i.test(currentSku)) {
-        let nextCode = `AVZ${String(counter).padStart(4, '0')}`;
-        while (usedSkus.has(nextCode)) {
-          counter++;
-          nextCode = `AVZ${String(counter).padStart(4, '0')}`;
-        }
-        usedSkus.add(nextCode);
-        counter++;
-
-        const nextOrig = currentSupplier || currentSku;
-        updateSkuStmt.run(nextCode, nextOrig, p.id);
-      }
-    }
-  });
-  migrateAllSkus();
-} catch (err) {
-  console.error('SKU migration notice:', err);
-}
-
 const app = express();
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '10mb' }));
@@ -135,11 +50,6 @@ function rateLimit(maxHits: number, windowMs: number) {
 interface AuthedRequest extends Request {
   user?: UserProfile;
   authToken?: string;
-}
-
-function isStaffOrAdmin(req?: Request): boolean {
-  const user = (req as AuthedRequest | undefined)?.user;
-  return Boolean(user && (user.role === 'super_admin' || user.role === 'staff'));
 }
 
 function getBearerToken(req: Request): string | null {
@@ -201,7 +111,7 @@ function createSession(userId: number, role: string, deviceInfo: string): string
   return token;
 }
 
-function serializeProduct(row: Record<string, unknown>, includePrivateSku = false) {
+function serializeProduct(row: Record<string, unknown>) {
   const stats = db
     .prepare('SELECT COALESCE(AVG(rating), 5.0) as avg_r, COUNT(*) as cnt FROM reviews WHERE product_id = ?')
     .get(row.id) as { avg_r: number; cnt: number };
@@ -225,7 +135,6 @@ function serializeProduct(row: Record<string, unknown>, includePrivateSku = fals
   return {
     id: Number(row.id),
     sku: String(row.sku),
-    ...(includePrivateSku ? { supplier_sku: String(row.supplier_sku || '') } : {}),
     name: String(row.name),
     brand: String(row.brand),
     category_slug: String(row.category_slug),
@@ -269,12 +178,12 @@ function serializeOrder(row: Record<string, unknown>, includeEvents = false) {
     customer_name: String(row.customer_name),
     email: String(row.email),
     phone: String(row.phone),
-    country: 'PK',
+    country: String(row.country),
     city: String(row.city),
     address: String(row.address),
     postal_code: String(row.postal_code),
-    currency: 'PKR',
-    exchange_rate: 1,
+    currency: String(row.currency),
+    exchange_rate: Number(row.exchange_rate),
     subtotal_pkr: Number(row.subtotal_pkr),
     discount_pkr: Number(row.discount_pkr),
     delivery_fee_pkr: Number(row.delivery_fee_pkr),
@@ -298,72 +207,40 @@ function serializeOrder(row: Record<string, unknown>, includeEvents = false) {
   };
 }
 
-// Shipping & currency locked exclusively to Pakistan ('PK') and PKR
-// Fixed PKR 250 delivery charge across all products/orders:
-// covers far locations, while any lower actual supplier/handling cost stays as store margin.
-const FIXED_STORE_DELIVERY_PKR = 250;
-
 function calculateShippingAndTax(
-  _countryCode: string,
-  _netSubtotalPkr: number,
-  _totalWeightKg: number,
-  _deliveryMethod: 'standard' | 'express' = 'standard'
+  countryCode: string,
+  netSubtotalPkr: number,
+  totalWeightKg: number,
+  deliveryMethod: 'standard' | 'express' = 'standard'
 ) {
-  return { deliveryFeePkr: FIXED_STORE_DELIVERY_PKR, taxPkr: 0 };
+  const settings = getSiteSettings();
+  const pkFreeThreshold = Math.max(0, Number(settings.pk_free_shipping_threshold_pkr ?? 25000));
+  const pkStandardFee = Math.max(0, Number(settings.pk_standard_delivery_pkr ?? 650));
+  const dest = (countryCode || 'PK').toUpperCase();
+  if (dest === 'PK') {
+    const baseDelivery = pkFreeThreshold > 0 && netSubtotalPkr >= pkFreeThreshold ? 0 : pkStandardFee;
+    const weightExtra = totalWeightKg > 2.5 ? Math.ceil(totalWeightKg - 2.5) * 250 : 0;
+    const expressExtra = deliveryMethod === 'express' ? 1200 : 0;
+    return { deliveryFeePkr: baseDelivery + weightExtra + expressExtra, taxPkr: 0 };
+  }
+  const dhlBase = 6500;
+  const weightSurcharge = Math.max(0, Math.ceil(totalWeightKg - 1)) * 1800;
+  const expressExtra = deliveryMethod === 'express' ? 4500 : 0;
+  const taxRates: Record<string, number> = {
+    AE: 0.05,
+    SA: 0.15,
+    GB: 0.12,
+    DE: 0.12,
+    FR: 0.12,
+    CA: 0.08,
+    US: 0.04,
+  };
+  const rate = taxRates[dest] ?? 0.08;
+  return {
+    deliveryFeePkr: dhlBase + weightSurcharge + expressExtra,
+    taxPkr: Math.round(netSubtotalPkr * rate),
+  };
 }
-
-// ==========================================
-// PWA MANIFEST, ICON & SERVICE WORKER
-// ==========================================
-
-app.get('/manifest.json', (_req, res) => {
-  res.type('application/manifest+json').json({
-    name: 'AVENZO LUXE',
-    short_name: 'AVENZO',
-    description: 'Beyond Luxury. Beyond Style.',
-    start_url: '/',
-    scope: '/',
-    display: 'standalone',
-    background_color: '#F7F4ED',
-    theme_color: '#101010',
-    icons: [
-      {
-        src: '/icon.svg',
-        sizes: 'any',
-        type: 'image/svg+xml',
-        purpose: 'any maskable',
-      },
-    ],
-  });
-});
-
-app.get('/icon.svg', (_req, res) => {
-  res.type('image/svg+xml').send(
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-      <rect width="128" height="128" rx="24" fill="#101010"/>
-      <rect x="10" y="10" width="108" height="108" rx="18" fill="none" stroke="#D6AD55" stroke-width="2.5"/>
-      <text x="64" y="82" text-anchor="middle" font-family="Georgia, serif" font-size="60" font-weight="700" fill="#D6AD55">A</text>
-    </svg>`
-  );
-});
-
-app.get('/sw.js', (_req, res) => {
-  res.type('application/javascript').send(
-    `self.addEventListener('install', (event) => {
-      self.skipWaiting();
-    });
-    self.addEventListener('activate', (event) => {
-      event.waitUntil(self.clients.claim());
-    });
-    self.addEventListener('fetch', (event) => {
-      if (event.request.mode === 'navigate') {
-        event.respondWith(
-          fetch(event.request).catch(() => caches.match('/'))
-        );
-      }
-    });`
-  );
-});
 
 // ==========================================
 // SEO ROUTES (robots.txt & sitemap.xml)
@@ -401,22 +278,8 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true, service: 'AVENZO LUXE Shared API', version: '2.0', timestamp: new Date().toISOString() });
 });
 
-app.get('/api/storefront/bootstrap', (req, res) => {
-  const rawSettings = getSiteSettings();
-  const rawAnnouncement = String(rawSettings.announcement_text || '');
-  const cleanedAnnouncement =
-    !rawAnnouncement.trim() || /25,000|25000|DHL Express/i.test(rawAnnouncement)
-      ? 'Cash on Delivery across Pakistan · Standard Delivery PKR 250'
-      : rawAnnouncement;
-
-  const settings: SiteSettings = {
-    ...rawSettings,
-    announcement_text: cleanedAnnouncement,
-    pk_standard_delivery_pkr: FIXED_STORE_DELIVERY_PKR,
-    pk_free_shipping_threshold_pkr: 0,
-    active_countries: ['PK'],
-    currency_rates_from_pkr: { PKR: 1, USD: 1, GBP: 1, AED: 1, EUR: 1, SAR: 1 },
-  };
+app.get('/api/storefront/bootstrap', (_req, res) => {
+  const settings = getSiteSettings();
   const categories = (
     db.prepare('SELECT * FROM categories WHERE is_visible = 1 ORDER BY sort_order ASC').all() as Array<Record<string, unknown>>
   ).map((c) => ({
@@ -429,12 +292,11 @@ app.get('/api/storefront/bootstrap', (req, res) => {
     sort_order: Number(c.sort_order),
   }));
 
-  const includePrivateSku = isStaffOrAdmin(req);
   const products = (
     db.prepare("SELECT * FROM products WHERE status IN ('Active', 'Out of Stock') ORDER BY id ASC").all() as Array<
       Record<string, unknown>
     >
-  ).map((r) => serializeProduct(r, includePrivateSku));
+  ).map(serializeProduct);
 
   const reviews = db
     .prepare(
@@ -470,7 +332,7 @@ app.post('/api/products/:id/reviews', requireAuth, (req: AuthedRequest, res) => 
 
   db.prepare(
     'INSERT INTO reviews (product_id, user_id, author_name, rating, comment, verified_purchase) VALUES (?, ?, ?, ?, ?, ?)'
-  ).run(id, req.user!.id, `${req.user!.full_name} · PK`, Math.round(rating), comment.trim().slice(0, 600), hasOrdered ? 1 : 0);
+  ).run(id, req.user!.id, `${req.user!.full_name} · ${req.user!.country}`, Math.round(rating), comment.trim().slice(0, 600), hasOrdered ? 1 : 0);
 
   const reviews = db.prepare('SELECT * FROM reviews WHERE product_id = ? ORDER BY id DESC').all(id);
   res.status(201).json({ reviews });
@@ -522,21 +384,14 @@ app.post('/api/coupons/validate', (req, res) => {
 });
 
 app.post('/api/checkout/quote', (req, res) => {
-  const { netSubtotalPkr, totalWeightKg, deliveryMethod } = req.body as {
+  const { country, netSubtotalPkr, totalWeightKg, deliveryMethod } = req.body as {
     country?: string;
     netSubtotalPkr?: number;
     totalWeightKg?: number;
     deliveryMethod?: 'standard' | 'express';
   };
   const method = deliveryMethod === 'express' ? 'express' : 'standard';
-  res.json(
-    calculateShippingAndTax(
-      'PK',
-      Math.max(0, Number(netSubtotalPkr || 0)),
-      Math.max(0, Number(totalWeightKg || 0)),
-      method
-    )
-  );
+  res.json(calculateShippingAndTax(country || 'PK', Math.max(0, Number(netSubtotalPkr || 0)), Math.max(0, Number(totalWeightKg || 0)), method));
 });
 
 app.post('/api/orders', (req: AuthedRequest, res) => {
@@ -544,9 +399,11 @@ app.post('/api/orders', (req: AuthedRequest, res) => {
     customer_name,
     email,
     phone,
+    country,
     city,
     address,
     postal_code,
+    currency,
     coupon_code,
     use_loyalty_points,
     delivery_method,
@@ -576,15 +433,14 @@ app.post('/api/orders', (req: AuthedRequest, res) => {
   if (!Array.isArray(items) || items.length === 0) {
     return res.status(400).json({ error: 'Your shopping bag is empty.' });
   }
-  const allowedMethods = ['Cash on Delivery', 'Bank Transfer', 'Debit / Credit Card', 'Easypaisa', 'JazzCash'];
+  const allowedMethods = ['Cash on Delivery', 'Bank Transfer', 'Debit / Credit Card', 'Easypaisa', 'JazzCash', 'PayPal', 'Apple Pay', 'Google Pay'];
   if (!payment_method || !allowedMethods.includes(payment_method)) {
     return res.status(400).json({ error: 'Please choose a supported payment method.' });
   }
 
-  // Country & currency locked exclusively to Pakistan ('PK') and 'PKR'
-  const destCountry = 'PK';
-  const targetCurrency = 'PKR';
-  const exchangeRate = 1;
+  const settings = getSiteSettings();
+  const targetCurrency = (currency || 'PKR') as keyof SiteSettings['currency_rates_from_pkr'];
+  const exchangeRate = settings.currency_rates_from_pkr[targetCurrency] ?? 1;
 
   try {
     const orderResult = db.transaction(() => {
@@ -669,7 +525,7 @@ app.post('/api/orders', (req: AuthedRequest, res) => {
           discountPkr =
             cRow.discount_type === 'percent'
               ? Math.round((subtotalPkr * cRow.value) / 100)
-              : Math.min(subtotalPkr, Math.round(rowDiscount(cRow.value)));
+              : Math.min(subtotalPkr, Math.round(cRow.value));
         }
       }
 
@@ -686,23 +542,25 @@ app.post('/api/orders', (req: AuthedRequest, res) => {
         loyaltyDiscountPkr = loyaltyPointsUsed * 20;
       }
 
+      const destCountry = (country || 'PK').toUpperCase();
       const shippingMethod: 'standard' | 'express' = delivery_method === 'express' ? 'express' : 'standard';
       const netAfterDiscount = Math.max(0, subtotalPkr - discountPkr - loyaltyDiscountPkr);
       const { deliveryFeePkr, taxPkr } = calculateShippingAndTax(destCountry, netAfterDiscount, totalWeightKg, shippingMethod);
       const totalPkr = Math.max(0, netAfterDiscount + deliveryFeePkr + taxPkr);
 
+      // Automated Fraud / Risk Detection
       const isHighRisk = totalPkr > 500000 || totalQty >= 8 || (payment_method === 'Cash on Delivery' && totalPkr > 150000);
       const riskFlag = isHighRisk ? 'High-Value Verification' : 'Normal';
 
       const orderCode = `AVZ-2026-${Math.floor(1100 + Math.random() * 8800)}`;
-      const courier = 'TCS Priority';
+      const courier = destCountry === 'PK' ? 'TCS Priority' : 'DHL Express Worldwide';
       const initialStatus: OrderStatus = isHighRisk
         ? 'Under Verification'
         : payment_method === 'Cash on Delivery'
         ? 'Confirmed'
         : 'Under Verification';
       const paymentStatus = payment_method === 'Cash on Delivery' ? 'Pending' : 'Authorized';
-      const leadDays = shippingMethod === 'express' ? 1 : 2;
+      const leadDays = shippingMethod === 'express' ? (destCountry === 'PK' ? 1 : 3) : (destCountry === 'PK' ? 2 : 5);
       const estDate = new Date(Date.now() + leadDays * 86400000).toISOString().slice(0, 10);
 
       const ins = db
@@ -759,7 +617,7 @@ app.post('/api/orders', (req: AuthedRequest, res) => {
       db.prepare('INSERT INTO order_events (order_id, status, note, actor) VALUES (?, ?, ?, ?)').run(
         ins.lastInsertRowid,
         initialStatus,
-        `Order submitted (${payment_method} · PKR)${isHighRisk ? ' — Flagged for manual verification' : ''}.`,
+        `Order submitted (${payment_method})${isHighRisk ? ' — Flagged for manual verification' : ''}.`,
         req.user?.email || 'Guest Checkout'
       );
 
@@ -773,10 +631,6 @@ app.post('/api/orders', (req: AuthedRequest, res) => {
   }
 });
 
-function rowDiscount(val: number): number {
-  return Math.max(0, Math.round(Number(val || 0)));
-}
-
 app.get('/api/orders/track/:code', (req, res) => {
   const code = (req.params.code || '').trim().toUpperCase();
   if (!code) return res.status(400).json({ error: 'Order code is required.' });
@@ -788,6 +642,7 @@ app.get('/api/orders/track/:code', (req, res) => {
 });
 
 app.get('/api/policies', (_req, res) => {
+  const settings = getSiteSettings();
   res.json({
     return_policy: {
       title: 'Return & Refund Policy',
@@ -798,18 +653,19 @@ app.get('/api/policies', (_req, res) => {
       refund_sla: '3-5 business days after warehouse quality inspection.',
     },
     shipping_policy: {
-      title: 'Domestic Shipping Policy (Pakistan · PKR Only)',
+      title: 'Domestic & International Shipping Policy',
       pakistan_couriers: ['TCS Priority', 'Leopards Courier', 'M&P Logistics', 'Pakistan Post'],
-      international_couriers: [],
-      currency: 'PKR',
-      pakistan_free_threshold_pkr: 0,
-      pakistan_standard_fee_pkr: FIXED_STORE_DELIVERY_PKR,
-      pakistan_express_surcharge_pkr: 0,
+      international_couriers: ['DHL Express Worldwide', 'FedEx International', 'UPS Worldwide'],
+      pakistan_free_threshold_pkr: Number(settings.pk_free_shipping_threshold_pkr ?? 25000),
+      pakistan_standard_fee_pkr: Number(settings.pk_standard_delivery_pkr ?? 650),
+      pakistan_express_surcharge_pkr: 1200,
+      international_base_fee_pkr: 6500,
+      international_express_surcharge_pkr: 4500,
     },
     privacy_policy:
       'AVENZO LUXE hashes account passwords using salted scrypt cryptography, authenticates via HTTPS Bearer tokens, never stores raw card credentials, and supports immediate account deletion.',
     terms_and_conditions:
-      'Orders undergo real-time stock verification in PKR. High-value refunds (> PKR 50,000) and Maintenance Mode changes require dual-owner Super Admin approval.',
+      'Orders undergo real-time stock verification. High-value refunds (> PKR 50,000) and Maintenance Mode changes require dual-owner Super Admin approval.',
   });
 });
 
@@ -1000,7 +856,7 @@ app.post('/api/auth/claim-admin', rateLimit(10, 60_000), (req, res) => {
 });
 
 app.post('/api/auth/register', rateLimit(15, 60_000), (req, res) => {
-  const { full_name, email, mobile, password } = req.body as {
+  const { full_name, email, mobile, country, password } = req.body as {
     full_name?: string;
     email?: string;
     mobile?: string;
@@ -1017,9 +873,9 @@ app.post('/api/auth/register', rateLimit(15, 60_000), (req, res) => {
   const info = db
     .prepare(
       `INSERT INTO users (full_name, email, mobile, country, password_hash, role)
-       VALUES (?, ?, ?, 'PK', ?, 'customer')`
+       VALUES (?, ?, ?, ?, ?, 'customer')`
     )
-    .run(full_name.trim(), cleanEmail, (mobile || '').trim(), hashPassword(password));
+    .run(full_name.trim(), cleanEmail, (mobile || '').trim(), (country || 'PK').toUpperCase(), hashPassword(password));
 
   const user = db.prepare('SELECT id, full_name, email, mobile, country, role, owner_slot, mfa_enabled, created_at FROM users WHERE id = ?').get(info.lastInsertRowid) as Omit<UserProfile, 'mfa_enabled'> & { mfa_enabled: number };
   const token = createSession(user.id, 'customer', req.headers['user-agent'] || 'Web');
@@ -1092,7 +948,7 @@ app.post('/api/auth/login', rateLimit(20, 60_000), (req, res) => {
       full_name: String(userRow.full_name),
       email: String(userRow.email),
       mobile: String(userRow.mobile),
-      country: 'PK',
+      country: String(userRow.country),
       role: String(userRow.role),
       owner_slot: userRow.owner_slot as UserProfile['owner_slot'],
       mfa_enabled: Boolean(userRow.mfa_enabled),
@@ -1129,7 +985,7 @@ app.post('/api/auth/verify-2fa', rateLimit(15, 60_000), (req, res) => {
   logAudit(String(userRow.email), String(userRow.role), 'LOGIN_2FA_VERIFIED', 'auth', 'Completed 2FA session sign-in.');
   res.json({
     token,
-    user: { ...userRow, country: 'PK', mfa_enabled: Boolean(userRow.mfa_enabled), loyalty_points: Number(userRow.loyalty_points ?? 0) },
+    user: { ...userRow, mfa_enabled: Boolean(userRow.mfa_enabled), loyalty_points: Number(userRow.loyalty_points ?? 0) },
   });
 });
 
@@ -1198,7 +1054,7 @@ app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
     label: String(a.label),
     recipient_name: String(a.recipient_name),
     phone: String(a.phone),
-    country: 'PK',
+    country: String(a.country),
     city: String(a.city),
     address: String(a.address),
     postal_code: String(a.postal_code),
@@ -1208,11 +1064,10 @@ app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
   const sellerRow = db.prepare('SELECT * FROM sellers WHERE user_id = ?').get(req.user!.id) as
     | Record<string, unknown>
     | undefined;
-  const includePrivateSku = isStaffOrAdmin(req);
   const sellerProducts = sellerRow
     ? (db.prepare('SELECT * FROM products WHERE seller_id = ? ORDER BY id DESC').all(sellerRow.id) as Array<
         Record<string, unknown>
-      >).map((r) => serializeProduct(r, includePrivateSku))
+      >).map(serializeProduct)
     : [];
 
   const tickets = (
@@ -1255,7 +1110,7 @@ app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
   }
   notifications.sort((a, b) => b.created_at.localeCompare(a.created_at));
 
-  res.json({ user: { ...req.user, country: 'PK' }, orders: myOrders, addresses, seller: sellerRow || null, sellerProducts, tickets, notifications });
+  res.json({ user: req.user, orders: myOrders, addresses, seller: sellerRow || null, sellerProducts, tickets, notifications });
 });
 
 app.post('/api/account/mfa', requireAuth, (req: AuthedRequest, res) => {
@@ -1268,7 +1123,7 @@ app.post('/api/account/mfa', requireAuth, (req: AuthedRequest, res) => {
 
 app.post('/api/account/preferences', requireAuth, (req: AuthedRequest, res) => {
   const { preferred_payment_method } = req.body as { preferred_payment_method?: string };
-  const allowed = ['Cash on Delivery', 'Bank Transfer', 'Debit / Credit Card', 'Easypaisa', 'JazzCash'];
+  const allowed = ['Cash on Delivery', 'Bank Transfer', 'Debit / Credit Card', 'Easypaisa', 'JazzCash', 'PayPal', 'Apple Pay', 'Google Pay'];
   if (!preferred_payment_method || !allowed.includes(preferred_payment_method)) {
     return res.status(400).json({ error: 'Select a supported payment preference label (raw card details are never stored).' });
   }
@@ -1325,7 +1180,7 @@ app.put('/api/account/bag-wishlist', requireAuth, (req: AuthedRequest, res) => {
 });
 
 app.post('/api/account/addresses', requireAuth, (req: AuthedRequest, res) => {
-  const { label, recipient_name, phone, city, address, postal_code, is_default } = req.body as Record<string, unknown>;
+  const { label, recipient_name, phone, country, city, address, postal_code, is_default } = req.body as Record<string, unknown>;
   if (!recipient_name || !phone || !city || !address) {
     return res.status(400).json({ error: 'Recipient name, phone, city, and street address are required.' });
   }
@@ -1341,7 +1196,7 @@ app.post('/api/account/addresses', requireAuth, (req: AuthedRequest, res) => {
       String(label || 'Home').slice(0, 40),
       String(recipient_name).slice(0, 120),
       String(phone).slice(0, 40),
-      'PK',
+      String(country || 'PK').toUpperCase(),
       String(city).slice(0, 80),
       String(address).slice(0, 300),
       String(postal_code || '00000').slice(0, 20),
@@ -1356,7 +1211,7 @@ app.delete('/api/account/addresses/:id', requireAuth, (req: AuthedRequest, res) 
 });
 
 app.post('/api/seller/apply', requireAuth, (req: AuthedRequest, res) => {
-  const { store_name, payout_iban } = req.body as {
+  const { store_name, country, payout_iban } = req.body as {
     store_name?: string;
     country?: string;
     payout_iban?: string;
@@ -1370,7 +1225,7 @@ app.post('/api/seller/apply', requireAuth, (req: AuthedRequest, res) => {
   db.prepare('INSERT INTO sellers (user_id, store_name, country, payout_iban, status) VALUES (?, ?, ?, ?, ?)').run(
     req.user!.id,
     store_name.trim().slice(0, 100),
-    'PK',
+    (country || 'PK').toUpperCase(),
     payout_iban.trim().slice(0, 60),
     'Pending Approval'
   );
@@ -1385,24 +1240,22 @@ app.post('/api/seller/products', requireAuth, (req: AuthedRequest, res) => {
   if (!seller || seller.status !== 'Approved') {
     return res.status(403).json({ error: 'Your Seller account must be approved by an Admin before submitting products.' });
   }
-  const { sku, supplier_sku, name, category_slug, selling_price_pkr, stock, description, image_url, gallery_urls, return_info } = req.body as Record<string, unknown>;
-  if (!name || !category_slug || !selling_price_pkr) {
-    return res.status(400).json({ error: 'Name, category, and selling price are required.' });
+  const { sku, name, category_slug, selling_price_pkr, stock, description, image_url, gallery_urls, return_info } = req.body as Record<string, unknown>;
+  if (!sku || !name || !category_slug || !selling_price_pkr) {
+    return res.status(400).json({ error: 'SKU, name, category, and selling price are required.' });
   }
-  const normalized = normalizeStoreAndSupplierSku(sku, supplier_sku);
   const primaryImg = sanitizeImageUrl(image_url) || '/src/assets/images/product_atelier_bag_1795877457019.jpg';
   const galleryList = buildGalleryList(gallery_urls, primaryImg);
   try {
     db.prepare(
       `INSERT INTO products (
-        sku, supplier_sku, name, brand, category_slug, subcategory, description,
+        sku, name, brand, category_slug, subcategory, description,
         original_price_pkr, selling_price_pkr, stock, sizes_json, colors_json,
         weight_kg, specs_json, delivery_info, return_info, image_url, gallery_json,
         badge, status, seller_id, wholesale_cost_pkr, moq
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
-      normalized.sku,
-      normalized.supplier_sku,
+      String(sku).trim().toUpperCase(),
       String(name).trim(),
       seller.store_name.toUpperCase(),
       String(category_slug).trim(),
@@ -1459,7 +1312,7 @@ app.delete('/api/auth/account', requireAuth, (req: AuthedRequest, res) => {
 // ==========================================
 
 app.post('/api/ai/assist', rateLimit(35, 60_000), async (req: AuthedRequest, res) => {
-  const { assistantRole, prompt, history, orderCode } = req.body as {
+  const { assistantRole, prompt, history, orderCode, currency, country } = req.body as {
     assistantRole?: AiAssistantRole;
     prompt?: string;
     history?: AiChatTurn[];
@@ -1478,7 +1331,7 @@ app.post('/api/ai/assist', rateLimit(35, 60_000), async (req: AuthedRequest, res
       userRole: req.user?.role ?? 'guest',
       userEmail: req.user?.email ?? 'guest@storefront',
       history,
-      extraContext: { orderCode, currency: 'PKR', country: 'PK' },
+      extraContext: { orderCode, currency, country },
     });
     res.json(result);
   } catch (err) {
@@ -1488,7 +1341,7 @@ app.post('/api/ai/assist', rateLimit(35, 60_000), async (req: AuthedRequest, res
 });
 
 app.post('/api/ai/assist/stream', rateLimit(35, 60_000), async (req: AuthedRequest, res) => {
-  const { assistantRole, prompt, history, orderCode } = req.body as {
+  const { assistantRole, prompt, history, orderCode, currency, country } = req.body as {
     assistantRole?: AiAssistantRole;
     prompt?: string;
     history?: AiChatTurn[];
@@ -1520,7 +1373,7 @@ app.post('/api/ai/assist/stream', rateLimit(35, 60_000), async (req: AuthedReque
       userRole: req.user?.role ?? 'guest',
       userEmail: req.user?.email ?? 'guest@storefront',
       history,
-      extraContext: { orderCode, currency: 'PKR', country: 'PK' },
+      extraContext: { orderCode, currency, country },
       onChunk: (chunk) => {
         if (!closed && !res.writableEnded) {
           res.write(`data: ${JSON.stringify({ chunk })}\n\n`);
@@ -1608,9 +1461,8 @@ app.get('/api/admin/overview', requireAdmin, (_req, res) => {
   const orders = (db.prepare('SELECT * FROM orders ORDER BY id DESC').all() as Array<Record<string, unknown>>).map((o) =>
     serializeOrder(o, true)
   );
-  // Admin view receives private supplier_sku so only authenticated admin/staff sees original codes
   const products = (db.prepare('SELECT * FROM products ORDER BY id DESC').all() as Array<Record<string, unknown>>).map(
-    (r) => serializeProduct(r, true)
+    serializeProduct
   );
   const categories = (db.prepare('SELECT * FROM categories ORDER BY sort_order ASC').all() as Array<Record<string, unknown>>).map(
     (c) => ({
@@ -1716,7 +1568,7 @@ app.get('/api/admin/overview', requireAdmin, (_req, res) => {
 
   const customers = db
     .prepare(
-      `SELECT u.id, u.full_name, u.email, u.mobile, 'PK' as country, u.loyalty_points, u.preferred_payment_method, u.created_at,
+      `SELECT u.id, u.full_name, u.email, u.mobile, u.country, u.loyalty_points, u.preferred_payment_method, u.created_at,
               COUNT(o.id) as order_count,
               COALESCE(SUM(CASE WHEN o.order_status NOT IN ('Cancelled','Refunded') THEN o.total_pkr ELSE 0 END), 0) as total_spent_pkr
        FROM users u
@@ -1772,11 +1624,7 @@ app.get('/api/admin/overview', requireAdmin, (_req, res) => {
     tickets,
     coupons,
     staff,
-    settings: {
-      ...settings,
-      active_countries: ['PK'],
-      currency_rates_from_pkr: { PKR: 1, USD: 1, GBP: 1, AED: 1, EUR: 1, SAR: 1 },
-    },
+    settings,
   });
 });
 
@@ -1823,7 +1671,6 @@ function buildGalleryList(rawGallery: unknown, primaryImg: string): string[] {
 app.post('/api/admin/products', requireAdmin, (req: AuthedRequest, res) => {
   const {
     sku,
-    supplier_sku,
     name,
     brand,
     category_slug,
@@ -1849,11 +1696,10 @@ app.post('/api/admin/products', requireAdmin, (req: AuthedRequest, res) => {
     affiliate_partner,
   } = req.body as Record<string, unknown>;
 
-  if (!name || !brand || !category_slug || !selling_price_pkr) {
-    return res.status(400).json({ error: 'Name, brand, category, and selling price are required.' });
+  if (!sku || !name || !brand || !category_slug || !selling_price_pkr) {
+    return res.status(400).json({ error: 'SKU, name, brand, category, and selling price are required.' });
   }
 
-  const normalizedCodes = normalizeStoreAndSupplierSku(sku, supplier_sku);
   const primaryImg =
     sanitizeImageUrl(image_url) || '/src/assets/images/product_atelier_bag_1795877457019.jpg';
   const galleryList = buildGalleryList(gallery ?? gallery_urls, primaryImg);
@@ -1862,15 +1708,14 @@ app.post('/api/admin/products', requireAdmin, (req: AuthedRequest, res) => {
     const ins = db
       .prepare(
         `INSERT INTO products (
-          sku, supplier_sku, name, brand, category_slug, subcategory, description,
+          sku, name, brand, category_slug, subcategory, description,
           original_price_pkr, selling_price_pkr, stock, sizes_json, colors_json,
           weight_kg, specs_json, delivery_info, return_info, image_url, gallery_json, video_url,
           badge, status, supplier_id, wholesale_cost_pkr, moq, affiliate_url, affiliate_partner
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
-        normalizedCodes.sku,
-        normalizedCodes.supplier_sku,
+        String(sku).trim().toUpperCase(),
         String(name).trim(),
         String(brand).trim().toUpperCase(),
         String(category_slug).trim(),
@@ -1883,7 +1728,7 @@ app.post('/api/admin/products', requireAdmin, (req: AuthedRequest, res) => {
         Array.isArray(colors) && colors.length > 0 ? JSON.stringify(colors) : JSON.stringify(['Obsidian']),
         Number(weight_kg || 0.8),
         JSON.stringify({ Authenticity: 'Certified AVENZO LUXE' }),
-        String(delivery_info || 'Insured Express Courier · PKR 250').trim(),
+        String(delivery_info || 'Insured Express Courier').trim(),
         String(return_info || '14-day unused return & exchange policy').trim(),
         primaryImg,
         JSON.stringify(galleryList),
@@ -1896,9 +1741,9 @@ app.post('/api/admin/products', requireAdmin, (req: AuthedRequest, res) => {
         sanitizeAffiliateUrl(affiliate_url),
         String(affiliate_partner || '').trim()
       );
-    logAudit(req.user!.email, req.user!.role, 'CREATE_PRODUCT', normalizedCodes.sku, `Created product ${name} (${galleryList.length} images)`);
+    logAudit(req.user!.email, req.user!.role, 'CREATE_PRODUCT', String(sku), `Created product ${name} (${galleryList.length} images)`);
     const row = db.prepare('SELECT * FROM products WHERE id = ?').get(ins.lastInsertRowid) as Record<string, unknown>;
-    res.status(201).json({ product: serializeProduct(row, true) });
+    res.status(201).json({ product: serializeProduct(row) });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to create product.' });
   }
@@ -1960,13 +1805,12 @@ app.post('/api/admin/products/import-csv', requireAdmin, (req: AuthedRequest, re
 
   const upsert = db.prepare(`
     INSERT INTO products (
-      sku, supplier_sku, name, brand, category_slug, subcategory, description,
+      sku, name, brand, category_slug, subcategory, description,
       original_price_pkr, selling_price_pkr, wholesale_cost_pkr, stock,
       sizes_json, colors_json, delivery_info, image_url, gallery_json, return_info,
       badge, status, supplier_id, affiliate_url, affiliate_partner
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'New Arrival', ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'New Arrival', ?, ?, ?, ?)
     ON CONFLICT(sku) DO UPDATE SET
-      supplier_sku = CASE WHEN excluded.supplier_sku != '' THEN excluded.supplier_sku ELSE products.supplier_sku END,
       name = excluded.name,
       brand = excluded.brand,
       category_slug = excluded.category_slug,
@@ -2011,7 +1855,6 @@ app.post('/api/admin/products/import-csv', requireAdmin, (req: AuthedRequest, re
         returnPolicy,
         sizesPipe,
         colorsPipe,
-        supplierSkuCol,
       ] = cols;
       const parsedSell = Number(sellPrice);
       const parsedCost = Number(costPrice);
@@ -2028,12 +1871,10 @@ app.post('/api/admin/products/import-csv', requireAdmin, (req: AuthedRequest, re
       const origNum = Number(origPrice || priceNum);
       const stockNum = Number(stockStr ?? 10);
 
-      if (!name || !brand || !category || Number.isNaN(priceNum) || priceNum <= 0) {
+      if (!sku || !name || !brand || !category || Number.isNaN(priceNum) || priceNum <= 0) {
         skipped++;
         continue;
       }
-
-      const normalizedRowSku = normalizeStoreAndSupplierSku(sku, supplierSkuCol);
       const safeImage =
         sanitizeImageUrl(imageUrl) || '/src/assets/images/product_atelier_bag_1795877457019.jpg';
       const galleryArr = buildGalleryList(galleryUrls ? galleryUrls.split('|') : [], safeImage);
@@ -2052,11 +1893,10 @@ app.post('/api/admin/products/import-csv', requireAdmin, (req: AuthedRequest, re
       const deliveryLabel =
         deliveryCharge > 0
           ? `Includes supplier dispatch surcharge (PKR ${deliveryCharge.toLocaleString()}) · 2-4 days domestic`
-          : 'Standard 2-4 day insured courier · PKR 250';
+          : 'Standard 2-4 day insured courier';
 
       upsert.run(
-        normalizedRowSku.sku,
-        normalizedRowSku.supplier_sku,
+        sku.toUpperCase(),
         name,
         brand.toUpperCase(),
         category.toLowerCase(),
@@ -2122,7 +1962,7 @@ app.patch('/api/admin/products/:id', requireAdmin, (req: AuthedRequest, res) => 
   );
   logAudit(req.user!.email, req.user!.role, 'UPDATE_PRODUCT', String(existing.sku), `Stock=${nextStock}, Price=${nextPrice}, Status=${nextStatus}`);
   const row = db.prepare('SELECT * FROM products WHERE id = ?').get(id) as Record<string, unknown>;
-  res.json({ product: serializeProduct(row, true) });
+  res.json({ product: serializeProduct(row) });
 });
 
 app.delete('/api/admin/products/:id', requireAdmin, (req: AuthedRequest, res) => {
@@ -2160,8 +2000,6 @@ app.put('/api/admin/products/:id', requireAdmin, (req: AuthedRequest, res) => {
   if (!existing) return res.status(404).json({ error: 'Product not found.' });
 
   const {
-    sku,
-    supplier_sku,
     name,
     brand,
     category_slug,
@@ -2187,67 +2025,49 @@ app.put('/api/admin/products/:id', requireAdmin, (req: AuthedRequest, res) => {
     affiliate_partner,
   } = req.body as Record<string, unknown>;
 
-  const normalized = normalizeStoreAndSupplierSku(
-    sku !== undefined ? sku : existing.sku,
-    supplier_sku !== undefined ? supplier_sku : existing.supplier_sku,
-    String(existing.sku)
-  );
-  const nextSku = normalized.sku;
-  const nextSupplierSku = normalized.supplier_sku;
-
   const nextPrimaryImg = sanitizeImageUrl(image_url) || String(existing.image_url);
   const nextGalleryJson =
     gallery !== undefined
       ? JSON.stringify(buildGalleryList(gallery, nextPrimaryImg))
       : String(existing.gallery_json || '[]');
 
-  try {
-    db.prepare(
-      `UPDATE products SET
-        sku = ?, supplier_sku = ?, name = ?, brand = ?, category_slug = ?, subcategory = ?, description = ?,
-        original_price_pkr = ?, selling_price_pkr = ?, wholesale_cost_pkr = ?, stock = ?,
-        sizes_json = ?, colors_json = ?, variants_json = ?, badge = ?, video_url = ?, image_url = ?, gallery_json = ?,
-        delivery_info = ?, return_info = ?, weight_kg = ?, specs_json = ?, status = ?,
-        affiliate_url = ?, affiliate_partner = ?
-       WHERE id = ?`
-    ).run(
-      nextSku,
-      nextSupplierSku,
-      String(name || existing.name).trim(),
-      String(brand || existing.brand).trim().toUpperCase(),
-      String(category_slug || existing.category_slug).trim(),
-      String(subcategory || existing.subcategory).trim(),
-      String(description || existing.description).trim(),
-      Number(original_price_pkr ?? existing.original_price_pkr),
-      Number(selling_price_pkr ?? existing.selling_price_pkr),
-      Number(wholesale_cost_pkr ?? existing.wholesale_cost_pkr),
-      Math.max(0, Number(stock ?? existing.stock)),
-      Array.isArray(sizes) ? JSON.stringify(sizes) : String(existing.sizes_json),
-      Array.isArray(colors) ? JSON.stringify(colors) : String(existing.colors_json),
-      Array.isArray(variants) ? JSON.stringify(variants) : String(existing.variants_json || '[]'),
-      String(badge ?? existing.badge),
-      String(video_url ?? existing.video_url),
-      nextPrimaryImg,
-      nextGalleryJson,
-      delivery_info !== undefined ? String(delivery_info).trim() : String(existing.delivery_info),
-      return_info !== undefined ? String(return_info).trim() : String(existing.return_info),
-      weight_kg !== undefined ? Number(weight_kg) : Number(existing.weight_kg),
-      specs && typeof specs === 'object' ? JSON.stringify(specs) : String(existing.specs_json || '{}'),
-      String(status || existing.status),
-      affiliate_url !== undefined ? sanitizeAffiliateUrl(affiliate_url) : String(existing.affiliate_url || ''),
-      affiliate_partner !== undefined ? String(affiliate_partner || '').trim() : String(existing.affiliate_partner || ''),
-      id
-    );
-    logAudit(req.user!.email, req.user!.role, 'EDIT_PRODUCT', nextSku, `Updated SKU=${nextSku}, SupplierSKU=${nextSupplierSku || 'none'}`);
-    const row = db.prepare('SELECT * FROM products WHERE id = ?').get(id) as Record<string, unknown>;
-    res.json({ product: serializeProduct(row, true) });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Could not update product.';
-    if (msg.includes('UNIQUE constraint failed: products.sku')) {
-      return res.status(409).json({ error: `SKU "${nextSku}" already exists on another product.` });
-    }
-    res.status(400).json({ error: msg });
-  }
+  db.prepare(
+    `UPDATE products SET
+      name = ?, brand = ?, category_slug = ?, subcategory = ?, description = ?,
+      original_price_pkr = ?, selling_price_pkr = ?, wholesale_cost_pkr = ?, stock = ?,
+      sizes_json = ?, colors_json = ?, variants_json = ?, badge = ?, video_url = ?, image_url = ?, gallery_json = ?,
+      delivery_info = ?, return_info = ?, weight_kg = ?, specs_json = ?, status = ?,
+      affiliate_url = ?, affiliate_partner = ?
+     WHERE id = ?`
+  ).run(
+    String(name || existing.name).trim(),
+    String(brand || existing.brand).trim().toUpperCase(),
+    String(category_slug || existing.category_slug).trim(),
+    String(subcategory || existing.subcategory).trim(),
+    String(description || existing.description).trim(),
+    Number(original_price_pkr ?? existing.original_price_pkr),
+    Number(selling_price_pkr ?? existing.selling_price_pkr),
+    Number(wholesale_cost_pkr ?? existing.wholesale_cost_pkr),
+    Math.max(0, Number(stock ?? existing.stock)),
+    Array.isArray(sizes) ? JSON.stringify(sizes) : String(existing.sizes_json),
+    Array.isArray(colors) ? JSON.stringify(colors) : String(existing.colors_json),
+    Array.isArray(variants) ? JSON.stringify(variants) : String(existing.variants_json || '[]'),
+    String(badge ?? existing.badge),
+    String(video_url ?? existing.video_url),
+    nextPrimaryImg,
+    nextGalleryJson,
+    delivery_info !== undefined ? String(delivery_info).trim() : String(existing.delivery_info),
+    return_info !== undefined ? String(return_info).trim() : String(existing.return_info),
+    weight_kg !== undefined ? Number(weight_kg) : Number(existing.weight_kg),
+    specs && typeof specs === 'object' ? JSON.stringify(specs) : String(existing.specs_json || '{}'),
+    String(status || existing.status),
+    affiliate_url !== undefined ? sanitizeAffiliateUrl(affiliate_url) : String(existing.affiliate_url || ''),
+    affiliate_partner !== undefined ? String(affiliate_partner || '').trim() : String(existing.affiliate_partner || ''),
+    id
+  );
+  logAudit(req.user!.email, req.user!.role, 'EDIT_PRODUCT', String(existing.sku), `Full edit applied (gallery & return policy updated)`);
+  const row = db.prepare('SELECT * FROM products WHERE id = ?').get(id) as Record<string, unknown>;
+  res.json({ product: serializeProduct(row) });
 });
 
 app.post('/api/admin/coupons', requireAdmin, (req: AuthedRequest, res) => {
@@ -2602,8 +2422,18 @@ app.put('/api/admin/settings', requireAdmin, (req: AuthedRequest, res) => {
       typeof incoming.homepage_theme_index === 'number' && !Number.isNaN(incoming.homepage_theme_index)
         ? ((Math.round(incoming.homepage_theme_index) % 20) + 20) % 20
         : current.homepage_theme_index ?? 0,
-    pk_standard_delivery_pkr: FIXED_STORE_DELIVERY_PKR,
-    pk_free_shipping_threshold_pkr: 0,
+    pk_standard_delivery_pkr:
+      typeof incoming.pk_standard_delivery_pkr === 'number' &&
+      !Number.isNaN(incoming.pk_standard_delivery_pkr) &&
+      incoming.pk_standard_delivery_pkr >= 0
+        ? Math.round(incoming.pk_standard_delivery_pkr)
+        : current.pk_standard_delivery_pkr ?? 650,
+    pk_free_shipping_threshold_pkr:
+      typeof incoming.pk_free_shipping_threshold_pkr === 'number' &&
+      !Number.isNaN(incoming.pk_free_shipping_threshold_pkr) &&
+      incoming.pk_free_shipping_threshold_pkr >= 0
+        ? Math.round(incoming.pk_free_shipping_threshold_pkr)
+        : current.pk_free_shipping_threshold_pkr ?? 25000,
     homepage_sections: incoming.homepage_sections
       ? {
           featured_categories: Boolean(incoming.homepage_sections.featured_categories),
@@ -2623,25 +2453,25 @@ app.put('/api/admin/settings', requireAdmin, (req: AuthedRequest, res) => {
       typeof incoming.monthly_operating_expense_pkr === 'number'
         ? incoming.monthly_operating_expense_pkr
         : current.monthly_operating_expense_pkr,
-    active_countries: ['PK'],
+    active_countries: Array.isArray(incoming.active_countries) ? incoming.active_countries : current.active_countries,
     enabled_languages:
       Array.isArray(incoming.enabled_languages) && incoming.enabled_languages.length > 0
         ? incoming.enabled_languages
         : current.enabled_languages,
-    currency_rates_from_pkr: { PKR: 1, USD: 1, GBP: 1, AED: 1, EUR: 1, SAR: 1 },
+    currency_rates_from_pkr: incoming.currency_rates_from_pkr ?? current.currency_rates_from_pkr,
     payment_gateways: Array.isArray(incoming.payment_gateways) ? incoming.payment_gateways : current.payment_gateways,
     courier_partners: Array.isArray(incoming.courier_partners) ? incoming.courier_partners : current.courier_partners,
     maintenance_mode: current.maintenance_mode,
   };
 
   saveSiteSettings(nextSettings);
-  logAudit(req.user!.email, req.user!.role, 'UPDATE_SITE_DESIGN', 'site_settings', 'Updated storefront settings (Fixed PKR 250 delivery).');
+  logAudit(req.user!.email, req.user!.role, 'UPDATE_SITE_DESIGN', 'site_settings', 'Updated storefront/gateway/international settings.');
   res.json({ settings: nextSettings });
 });
 
 app.get('/api/admin/export/products.csv', requireAdmin, (_req, res) => {
-  const rows = db.prepare('SELECT sku, supplier_sku, name, brand, category_slug, selling_price_pkr, wholesale_cost_pkr, stock, status, image_url, gallery_json, return_info FROM products ORDER BY id ASC').all() as Array<Record<string, unknown>>;
-  const header = 'SKU,SupplierSKU,Name,Brand,Category,SellingPricePKR,WholesaleCostPKR,Stock,Status,ImageURL,GalleryURLs,ReturnPolicy';
+  const rows = db.prepare('SELECT sku, name, brand, category_slug, selling_price_pkr, wholesale_cost_pkr, stock, status, image_url, gallery_json, return_info FROM products ORDER BY id ASC').all() as Array<Record<string, unknown>>;
+  const header = 'SKU,Name,Brand,Category,SellingPricePKR,WholesaleCostPKR,Stock,Status,ImageURL,GalleryURLs,ReturnPolicy';
   const lines = rows.map((r) => {
     let galleryPipe = '';
     try {
@@ -2650,7 +2480,7 @@ app.get('/api/admin/export/products.csv', requireAdmin, (_req, res) => {
     } catch {
       galleryPipe = '';
     }
-    return `"${String(r.sku)}","${String(r.supplier_sku || '').replace(/"/g, '""')}","${String(r.name).replace(/"/g, '""')}","${String(r.brand)}","${String(r.category_slug)}",${r.selling_price_pkr},${r.wholesale_cost_pkr},${r.stock},"${r.status}","${String(r.image_url || '').replace(/"/g, '""')}","${galleryPipe.replace(/"/g, '""')}","${String(r.return_info || '').replace(/"/g, '""')}"`;
+    return `"${String(r.sku)}","${String(r.name).replace(/"/g, '""')}","${String(r.brand)}","${String(r.category_slug)}",${r.selling_price_pkr},${r.wholesale_cost_pkr},${r.stock},"${r.status}","${String(r.image_url || '').replace(/"/g, '""')}","${galleryPipe.replace(/"/g, '""')}","${String(r.return_info || '').replace(/"/g, '""')}"`;
   });
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', 'attachment; filename="avenzo_luxe_products.csv"');
@@ -2667,16 +2497,15 @@ function escapeXml(val: unknown): string {
 
 app.get('/api/admin/export/products.xls', requireAdmin, (_req, res) => {
   const rows = db
-    .prepare('SELECT sku, supplier_sku, name, brand, category_slug, selling_price_pkr, wholesale_cost_pkr, stock, status FROM products ORDER BY id ASC')
+    .prepare('SELECT sku, name, brand, category_slug, selling_price_pkr, wholesale_cost_pkr, stock, status FROM products ORDER BY id ASC')
     .all() as Array<Record<string, unknown>>;
-  const headers = ['SKU', 'SupplierSKU', 'Name', 'Brand', 'Category', 'SellingPricePKR', 'WholesaleCostPKR', 'Stock', 'Status'];
+  const headers = ['SKU', 'Name', 'Brand', 'Category', 'SellingPricePKR', 'WholesaleCostPKR', 'Stock', 'Status'];
   const xmlRows = [
     `<Row>${headers.map((h) => `<Cell><Data ss:Type="String">${escapeXml(h)}</Data></Cell>`).join('')}</Row>`,
     ...rows.map(
       (r) =>
         `<Row>` +
         `<Cell><Data ss:Type="String">${escapeXml(r.sku)}</Data></Cell>` +
-        `<Cell><Data ss:Type="String">${escapeXml(r.supplier_sku || '')}</Data></Cell>` +
         `<Cell><Data ss:Type="String">${escapeXml(r.name)}</Data></Cell>` +
         `<Cell><Data ss:Type="String">${escapeXml(r.brand)}</Data></Cell>` +
         `<Cell><Data ss:Type="String">${escapeXml(r.category_slug)}</Data></Cell>` +
