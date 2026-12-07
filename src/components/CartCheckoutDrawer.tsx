@@ -1,8 +1,20 @@
 import { useEffect, useState } from 'react';
-import { Bookmark, CheckCircle2, FileText, Lock, MapPin, Minus, Plus, ShoppingBag, Trash2, Truck, X } from 'lucide-react';
-import type { CartItem, CountryCode, CurrencyCode, Order, SiteSettings, UserAddress, UserProfile } from '../shared/types';
+import {
+  Bookmark,
+  CheckCircle2,
+  ExternalLink,
+  Lock,
+  Minus,
+  Plus,
+  ShoppingBag,
+  Trash2,
+  Truck,
+  X,
+} from 'lucide-react';
+import type { CartItem, CountryCode, CurrencyCode, Order, SiteSettings, UserProfile } from '../shared/types';
 import { formatMoney } from '../utils/currency';
-import { InvoiceModal } from './InvoiceModal';
+
+const WHATSAPP_NUMBER = '923048344478'; // 0304 8344478
 
 interface CartCheckoutDrawerProps {
   open: boolean;
@@ -30,7 +42,6 @@ export function CartCheckoutDrawer({
   currency,
   settings,
   user,
-  authToken,
   onClose,
   onUpdateQty,
   onRemoveItem,
@@ -42,7 +53,6 @@ export function CartCheckoutDrawer({
 }: CartCheckoutDrawerProps) {
   const [step, setStep] = useState<'bag' | 'checkout' | 'receipt'>('bag');
 
-  const [savedAddresses, setSavedAddresses] = useState<UserAddress[]>([]);
   const [customerName, setCustomerName] = useState(user?.full_name || '');
   const [email, setEmail] = useState(user?.email || '');
   const [phone, setPhone] = useState(user?.mobile || '');
@@ -50,38 +60,28 @@ export function CartCheckoutDrawer({
   const [city, setCity] = useState('Lahore');
   const [address, setAddress] = useState('');
   const [postalCode, setPostalCode] = useState('');
-  const deliveryMethod: 'standard' = 'standard';
   const [cartReminderConsent, setCartReminderConsent] = useState(false);
   const [paymentMethod, setPaymentMethod] = useState('Cash on Delivery');
   const [submitting, setSubmitting] = useState(false);
   const [checkoutError, setCheckoutError] = useState('');
   const [confirmedOrder, setConfirmedOrder] = useState<Order | null>(null);
-  const [showInvoice, setShowInvoice] = useState(false);
+  const [whatsappUrl, setWhatsappUrl] = useState('');
 
   useEffect(() => {
-    if (!open || !authToken) return;
-    fetch('/api/auth/me', { headers: { Authorization: `Bearer ${authToken}` } })
-      .then((r) => r.json())
-      .then((d) => {
-        const list = (d.addresses || []) as UserAddress[];
-        setSavedAddresses(list);
-        const def = list.find((a) => a.is_default) || list[0];
-        if (def && !address) {
-          setCustomerName(def.recipient_name);
-          setPhone(def.phone);
-          setCity(def.city);
-          setAddress(def.address);
-          setPostalCode(def.postal_code);
-        }
-      })
-      .catch(() => {});
-  }, [open, authToken, address]);
+    if (user) {
+      setCustomerName((prev) => prev || user.full_name || '');
+      setEmail((prev) => prev || user.email || '');
+      setPhone((prev) => prev || user.mobile || '');
+    }
+  }, [user]);
 
   const getItemUnitPricePkr = (it: CartItem) => {
     const v = it.product.variants?.find(
       (variant) => variant.size === it.selectedSize && variant.color === it.selectedColor
     );
-    return v ? Math.max(100, it.product.selling_price_pkr + Number(v.price_delta_pkr || 0)) : it.product.selling_price_pkr;
+    return v
+      ? Math.max(100, it.product.selling_price_pkr + Number(v.price_delta_pkr || 0))
+      : it.product.selling_price_pkr;
   };
 
   const subtotalPkr = items.reduce((sum, it) => sum + getItemUnitPricePkr(it) * it.quantity, 0);
@@ -97,52 +97,134 @@ export function CartCheckoutDrawer({
 
   const paymentOptions = ['Cash on Delivery'];
 
-  async function placeOrder(e: React.FormEvent) {
+  function buildWhatsAppOrderMessage(params: {
+    orderCode: string;
+    name: string;
+    mobile: string;
+    customerEmail: string;
+    orderCity: string;
+    streetAddress: string;
+    zip: string;
+    cartItems: CartItem[];
+    subTotal: number;
+    delivery: number;
+    total: number;
+    payMethod: string;
+    reminderOptIn: boolean;
+  }) {
+    const itemLines = params.cartItems.map((it, idx) => {
+      const unitPrice = getItemUnitPricePkr(it);
+      const lineTotal = unitPrice * it.quantity;
+      const details = [it.selectedSize, it.selectedColor, it.giftWrap ? 'Gift Box' : '']
+        .filter(Boolean)
+        .join(' · ');
+      return `${idx + 1}. ${it.product.name} (${it.product.brand}) - ${details} x${it.quantity} = PKR ${lineTotal.toLocaleString()}`;
+    });
+
+    return [
+      'Assalam-o-Alaikum AVENZO LUXE, new order request:',
+      '',
+      `Order Ref: ${params.orderCode}`,
+      'Items:',
+      ...itemLines,
+      '',
+      `Subtotal: PKR ${params.subTotal.toLocaleString()}`,
+      `Delivery: ${params.delivery === 0 ? 'Free' : `PKR ${params.delivery.toLocaleString()}`}`,
+      `Total Payable: PKR ${params.total.toLocaleString()}`,
+      `Payment: ${params.payMethod}`,
+      '',
+      'Customer Details:',
+      `Name: ${params.name}`,
+      `Phone: ${params.mobile}`,
+      ...(params.customerEmail ? [`Email: ${params.customerEmail}`] : []),
+      `City: ${params.orderCity}, Pakistan`,
+      `Address: ${params.streetAddress}${params.zip ? ` (${params.zip})` : ''}`,
+      ...(params.reminderOptIn ? ['Notifications: Opted in for restock/bag alerts'] : []),
+    ].join('\n');
+  }
+
+  function placeOrder(e: React.FormEvent) {
     e.preventDefault();
     setCheckoutError('');
+
+    const finalName = (customerName || user?.full_name || '').trim();
+    const finalPhone = (phone || user?.mobile || '').trim();
+    const finalEmail = (email || user?.email || '').trim();
+    const finalCity = city.trim();
+    const finalAddress = address.trim();
+
+    if (items.length === 0) {
+      setCheckoutError('Your bag is empty.');
+      return;
+    }
+    if (!finalName || !finalPhone || !finalCity || !finalAddress) {
+      setCheckoutError('Please fill in your name, mobile number, city, and street address.');
+      return;
+    }
+
     setSubmitting(true);
     try {
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (authToken) headers.Authorization = `Bearer ${authToken}`;
-
-      const res = await fetch('/api/orders', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          customer_name: customerName || user?.full_name || '',
-          email: email || user?.email || '',
-          phone: phone || user?.mobile || '',
-          country: destCountry,
-          city,
-          address,
-          postal_code: postalCode,
-          currency,
-          coupon_code: null,
-          use_loyalty_points: false,
-          delivery_method: deliveryMethod,
-          delivery_fee_pkr: deliveryFeePkr,
-          cart_reminder_consent: cartReminderConsent,
-          payment_method: 'Cash on Delivery',
-          items: items.map((it) => ({
-            product_id: it.product.id,
-            quantity: it.quantity,
-            selectedSize: it.selectedSize,
-            selectedColor: it.selectedColor,
-            giftWrap: it.giftWrap,
-          })),
-        }),
+      const orderCode = `AVZ-${Date.now().toString().slice(-6)}`;
+      const message = buildWhatsAppOrderMessage({
+        orderCode,
+        name: finalName,
+        mobile: finalPhone,
+        customerEmail: finalEmail,
+        orderCity: finalCity,
+        streetAddress: finalAddress,
+        zip: postalCode.trim(),
+        cartItems: items,
+        subTotal: subtotalPkr,
+        delivery: deliveryFeePkr,
+        total: finalTotalPkr,
+        payMethod: paymentMethod,
+        reminderOptIn: cartReminderConsent,
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setCheckoutError(data.error || 'Could not place order.');
-        return;
-      }
-      setConfirmedOrder(data.order);
-      onOrderCreated(data.order);
+
+      const waLink = `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(message)}`;
+      setWhatsappUrl(waLink);
+
+      const localOrder = {
+        id: Date.now(),
+        order_code: orderCode,
+        order_status: 'Pending',
+        courier_name: 'Nationwide Courier (PK)',
+        tracking_number: '',
+        customer_name: finalName,
+        email: finalEmail,
+        phone: finalPhone,
+        country: destCountry,
+        city: finalCity,
+        address: finalAddress,
+        postal_code: postalCode.trim(),
+        payment_method: paymentMethod,
+        payment_status: 'Pending',
+        risk_flag: 'Normal',
+        estimated_delivery: '2-3 working days',
+        total_pkr: finalTotalPkr,
+        currency,
+        created_at: new Date().toISOString(),
+        items: items.map((it) => ({
+          product_id: it.product.id,
+          sku: it.product.sku || `AVZ-${it.product.id}`,
+          image_url: it.product.image_url,
+          name: it.product.name,
+          brand: it.product.brand,
+          quantity: it.quantity,
+          unit_price_pkr: getItemUnitPricePkr(it),
+          selectedSize: it.selectedSize,
+          selectedColor: it.selectedColor,
+          giftWrap: it.giftWrap,
+        })),
+      } as unknown as Order;
+
+      setConfirmedOrder(localOrder);
+      onOrderCreated(localOrder);
       onClearCart();
       setStep('receipt');
+      window.open(waLink, '_blank', 'noopener,noreferrer');
     } catch {
-      setCheckoutError('Network error while submitting your order.');
+      setCheckoutError('Could not open WhatsApp order link.');
     } finally {
       setSubmitting(false);
     }
@@ -155,7 +237,11 @@ export function CartCheckoutDrawer({
           <div className="flex items-center gap-2.5">
             <ShoppingBag className="w-4 h-4 text-[#D6AD55]" />
             <h2 className="font-display text-lg font-medium tracking-wide">
-              {step === 'bag' ? `Shopping Bag (${items.reduce((a, b) => a + b.quantity, 0)})` : step === 'checkout' ? 'Secure Checkout' : 'Order Confirmed'}
+              {step === 'bag'
+                ? `Shopping Bag (${items.reduce((a, b) => a + b.quantity, 0)})`
+                : step === 'checkout'
+                  ? 'WhatsApp Checkout'
+                  : 'Order Ready on WhatsApp'}
             </h2>
           </div>
           <button
@@ -182,7 +268,10 @@ export function CartCheckoutDrawer({
               ) : (
                 <div className="space-y-5">
                   {items.map((item, idx) => (
-                    <div key={`${item.product.id}-${item.selectedSize}-${item.selectedColor}`} className="flex gap-4 pb-5 border-b border-black/10">
+                    <div
+                      key={`${item.product.id}-${item.selectedSize}-${item.selectedColor}`}
+                      className="flex gap-4 pb-5 border-b border-black/10"
+                    >
                       <img
                         src={item.product.image_url}
                         alt={item.product.name}
@@ -254,7 +343,12 @@ export function CartCheckoutDrawer({
                   </p>
                   {savedForLater.map((sv, sIdx) => (
                     <div key={`${sv.product.id}-${sv.selectedSize}-${sIdx}`} className="flex items-center gap-3 p-2.5 bg-[#F7F4ED] text-xs">
-                      <img src={sv.product.image_url} alt={sv.product.name} referrerPolicy="no-referrer" className="w-12 h-12 object-cover shrink-0" />
+                      <img
+                        src={sv.product.image_url}
+                        alt={sv.product.name}
+                        referrerPolicy="no-referrer"
+                        className="w-12 h-12 object-cover shrink-0"
+                      />
                       <div className="flex-1 min-w-0">
                         <p className="font-semibold text-[#101010] truncate">{sv.product.name}</p>
                         <p className="text-[#242424]/70 tabular-nums">{formatMoney(getItemUnitPricePkr(sv), currency, settings)}</p>
@@ -282,34 +376,8 @@ export function CartCheckoutDrawer({
             <form id="avenzo-checkout-form" onSubmit={placeOrder} className="space-y-4">
               <div className="bg-[#F7F4ED] p-3 text-xs text-[#242424] flex items-center gap-2">
                 <Lock className="w-4 h-4 text-[#D6AD55] shrink-0" />
-                <span>Protected Checkout · Cash on Delivery order confirmation.</span>
+                <span>Direct WhatsApp Checkout · Order details open directly on WhatsApp (0304 8344478) with Cash on Delivery.</span>
               </div>
-
-              {savedAddresses.length > 0 && (
-                <div className="space-y-1.5">
-                  <span className="text-xs font-medium text-[#101010] flex items-center gap-1.5">
-                    <MapPin className="w-3.5 h-3.5 text-[#D6AD55]" /> Saved Addresses
-                  </span>
-                  <div className="flex flex-wrap gap-2">
-                    {savedAddresses.map((addr) => (
-                      <button
-                        key={addr.id}
-                        type="button"
-                        onClick={() => {
-                          setCustomerName(addr.recipient_name);
-                          setPhone(addr.phone);
-                          setCity(addr.city);
-                          setAddress(addr.address);
-                          setPostalCode(addr.postal_code);
-                        }}
-                        className="px-3 py-1.5 border border-black/15 text-xs hover:border-[#101010] bg-white"
-                      >
-                        {addr.label} ({addr.city})
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
@@ -335,9 +403,8 @@ export function CartCheckoutDrawer({
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-[#101010] mb-1">Email Address *</label>
+                <label className="block text-xs font-medium text-[#101010] mb-1">Email Address (Optional)</label>
                 <input
-                  required
                   type="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
@@ -395,10 +462,7 @@ export function CartCheckoutDrawer({
                   <Truck className="w-3.5 h-3.5 text-[#D6AD55]" /> Delivery Speed
                 </label>
                 <div className="grid grid-cols-1 gap-2 text-xs">
-                  <button
-                    type="button"
-                    className="p-3 border text-left border-[#101010] bg-[#101010] text-white"
-                  >
+                  <button type="button" className="p-3 border text-left border-[#101010] bg-[#101010] text-white">
                     <span className="font-semibold block">Standard Delivery</span>
                     <span className="text-[11px] opacity-80">2-3 days across Pakistan</span>
                   </button>
@@ -422,7 +486,7 @@ export function CartCheckoutDrawer({
                   ))}
                 </div>
                 <p className="mt-2 text-[11px] text-[#242424]/70">
-                  Cash on Delivery is active. Pay in cash when your parcel arrives.
+                  Cash on Delivery is active. Your order message will open directly in WhatsApp.
                 </p>
               </div>
 
@@ -433,7 +497,7 @@ export function CartCheckoutDrawer({
                   onChange={(e) => setCartReminderConsent(e.target.checked)}
                   className="accent-[#101010] mt-0.5"
                 />
-                <span>Opt in to AVENZO LUXE abandoned cart recovery & restock notifications for my bag.</span>
+                <span>Include restock & update preference in my WhatsApp order note.</span>
               </label>
 
               {checkoutError && <p className="text-xs text-red-700 font-medium">{checkoutError}</p>}
@@ -446,10 +510,10 @@ export function CartCheckoutDrawer({
                 <CheckCircle2 className="w-7 h-7 shrink-0" />
                 <div>
                   <h3 className="font-display text-xl text-[#101010] font-semibold">
-                    Order {confirmedOrder.order_code} Confirmed
+                    Order {confirmedOrder.order_code} Prepared
                   </h3>
                   <p className="text-xs text-[#242424]">
-                    {confirmedOrder.order_status} · {confirmedOrder.courier_name}
+                    Sent via WhatsApp · WhatsApp 0304 8344478
                   </p>
                 </div>
               </div>
@@ -468,15 +532,9 @@ export function CartCheckoutDrawer({
                 <div className="flex justify-between">
                   <span className="text-[#242424]/70">Payment Method</span>
                   <span className="font-medium text-[#101010]">
-                    {confirmedOrder.payment_method} ({confirmedOrder.payment_status})
+                    {confirmedOrder.payment_method} (Cash on Delivery)
                   </span>
                 </div>
-                {confirmedOrder.risk_flag !== 'Normal' && (
-                  <div className="flex justify-between text-amber-800">
-                    <span>Verification Review</span>
-                    <span className="font-semibold">{confirmedOrder.risk_flag}</span>
-                  </div>
-                )}
                 <div className="flex justify-between">
                   <span className="text-[#242424]/70">Estimated Delivery</span>
                   <span className="font-mono-tabular font-medium text-[#101010]">{confirmedOrder.estimated_delivery}</span>
@@ -488,16 +546,19 @@ export function CartCheckoutDrawer({
               </div>
 
               <p className="text-xs text-[#242424]/80 leading-relaxed">
-                Keep reference <span className="font-mono-tabular font-semibold text-[#101010]">{confirmedOrder.order_code}</span> to track courier handoffs or request an exchange in Track Order.
+                Your order summary has been formatted for WhatsApp (<span className="font-semibold text-[#101010]">0304 8344478</span>). If WhatsApp did not open automatically, click the button below.
               </p>
 
-              <button
-                type="button"
-                onClick={() => setShowInvoice(true)}
-                className="w-full py-3 bg-[#101010] text-white text-xs font-semibold inline-flex items-center justify-center gap-2 hover:bg-[#242424]"
-              >
-                <FileText className="w-4 h-4 text-[#D6AD55]" /> Print / Download Official Invoice
-              </button>
+              {whatsappUrl && (
+                <a
+                  href={whatsappUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="w-full py-3 bg-emerald-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 hover:bg-emerald-800"
+                >
+                  <ExternalLink className="w-4 h-4" /> Send Order on WhatsApp (0304 8344478)
+                </a>
+              )}
             </div>
           )}
         </div>
@@ -543,16 +604,13 @@ export function CartCheckoutDrawer({
                   disabled={submitting}
                   className="flex-1 py-3.5 bg-[#D6AD55] text-[#101010] text-xs font-semibold tracking-wider uppercase hover:bg-[#C29940] disabled:opacity-50 transition-colors"
                 >
-                  {submitting ? 'Confirming Order...' : 'Confirm & Place Order'}
+                  {submitting ? 'Opening WhatsApp...' : 'Confirm & Order on WhatsApp'}
                 </button>
               </div>
             )}
           </div>
         )}
       </div>
-      {showInvoice && confirmedOrder && (
-        <InvoiceModal order={confirmedOrder} currency={currency} settings={settings} onClose={() => setShowInvoice(false)} />
-      )}
     </div>
   );
 }

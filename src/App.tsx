@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Bot,
   ChevronDown,
   Eye,
   Globe,
@@ -40,6 +39,8 @@ import type {
 import { LANGUAGES, UI_COPY, formatMoney, translateCategoryName } from './utils/currency';
 import { HOMEPAGE_THEMES, getDailyThemeIndex, resolveHomepageTheme } from './utils/homepageThemes';
 
+const WHATSAPP_NUMBER = '923048344478'; // 0304 8344478
+
 interface ReviewBannerItem {
   id: number;
   author_name: string;
@@ -49,7 +50,7 @@ interface ReviewBannerItem {
 }
 
 const FALLBACK_SETTINGS: SiteSettings = {
-  announcement_text: 'Insured courier delivery across Pakistan with Cash on Delivery',
+  announcement_text: 'Insured courier delivery across Pakistan with Cash on Delivery · WhatsApp 0304 8344478',
   announcement_visible: true,
   hero_kicker: 'Autumn / Winter Maison Collection',
   hero_headline: 'Beyond Luxury. Beyond Style.',
@@ -59,7 +60,7 @@ const FALLBACK_SETTINGS: SiteSettings = {
   hero_image_url: '/src/assets/images/hero_avenzo_editorial_1795877455509.jpg',
   homepage_theme_mode: 'auto_daily',
   homepage_theme_index: 0,
-  pk_standard_delivery_pkr: 0,
+  pk_standard_delivery_pkr: 125,
   pk_free_shipping_threshold_pkr: 0,
   homepage_sections: {
     featured_categories: true,
@@ -81,6 +82,184 @@ const FALLBACK_SETTINGS: SiteSettings = {
   payment_gateways: [],
   courier_partners: [],
 };
+
+const FALLBACK_CATEGORIES = [
+  { id: 1, slug: 'watches', name: 'Watches', description: '', is_visible: 1, sort_order: 1, subcategories: ['Chronographs', 'Dress Timepieces'] },
+  { id: 2, slug: 'bags', name: 'Bags', description: '', is_visible: 1, sort_order: 2, subcategories: ['Atelier Totes', 'Weekenders'] },
+  { id: 3, slug: 'perfumes', name: 'Perfumes', description: '', is_visible: 1, sort_order: 3, subcategories: ['Royal Oud', 'Extrait de Parfum'] },
+  { id: 4, slug: 'women', name: 'Women', description: '', is_visible: 1, sort_order: 4, subcategories: ['Silk Couture', 'Evening Edit'] },
+  { id: 5, slug: 'men', name: 'Men', description: '', is_visible: 1, sort_order: 5, subcategories: ['Tailored Overcoats', 'Formal Essentials'] },
+  { id: 6, slug: 'shoes', name: 'Shoes', description: '', is_visible: 1, sort_order: 6, subcategories: ['Obsidian Footwear', 'Loafers'] },
+  { id: 7, slug: 'beauty', name: 'Beauty', description: '', is_visible: 1, sort_order: 7, subcategories: ['Gold Elixirs', 'Skincare Rituals'] },
+  { id: 8, slug: 'electronics', name: 'Electronics', description: '', is_visible: 1, sort_order: 8, subcategories: ['Obsidian Audio', 'Atelier Tech'] },
+  { id: 9, slug: 'home-living', name: 'Home & Living', description: '', is_visible: 1, sort_order: 9, subcategories: ['Travertine Candles', 'Decor'] },
+  { id: 10, slug: 'gifts', name: 'Gifts', description: '', is_visible: 1, sort_order: 10, subcategories: ['Luxury Coffrets', 'Presentation Sets'] },
+] as unknown as Category[];
+
+const FALLBACK_PRODUCTS = [
+  {
+    id: 1,
+    sku: 'AVZ-WTC-001',
+    name: 'Obsidian Royal Chronograph',
+    brand: 'Avenzo Horology',
+    category_slug: 'watches',
+    subcategory: 'Chronographs',
+    selling_price_pkr: 48500,
+    original_price_pkr: 56000,
+    image_url: '/src/assets/images/product_chronograph_watch_1795877456897.jpg',
+    description: 'Precision chronograph timepiece with brushed dark steel finish and gold-accented dial.',
+    sizes: ['40mm', '42mm'],
+    colors: ['Obsidian Gold', 'Matte Black'],
+    stock: 12,
+    weight_kg: 0.4,
+    rating_avg: 4.9,
+    rating_count: 34,
+    badge: 'Best Seller',
+    specs: {},
+    delivery_info: '2-3 working days across Pakistan',
+    return_info: '7-day exchange policy',
+    created_at: '2026-11-01T10:00:00.000Z',
+  },
+  {
+    id: 2,
+    sku: 'AVZ-BAG-002',
+    name: 'Atelier Full-Grain Leather Tote',
+    brand: 'Avenzo Leather',
+    category_slug: 'bags',
+    subcategory: 'Atelier Totes',
+    selling_price_pkr: 32900,
+    original_price_pkr: 38000,
+    image_url: '/src/assets/images/product_atelier_bag_1795877457019.jpg',
+    description: 'Structured full-grain calfskin bag crafted with refined gold hardware for daily executive carry.',
+    sizes: ['Standard'],
+    colors: ['Espresso', 'Obsidian'],
+    stock: 18,
+    weight_kg: 0.9,
+    rating_avg: 4.8,
+    rating_count: 27,
+    badge: 'New Arrival',
+    specs: {},
+    delivery_info: '2-3 working days across Pakistan',
+    return_info: '7-day exchange policy',
+    created_at: '2026-11-05T10:00:00.000Z',
+  },
+  {
+    id: 3,
+    sku: 'AVZ-PRF-003',
+    name: 'Oud Majestic Extrait 100ml',
+    brand: 'Avenzo Parfums',
+    category_slug: 'perfumes',
+    subcategory: 'Royal Oud',
+    selling_price_pkr: 18500,
+    original_price_pkr: 22000,
+    image_url: '/src/assets/images/product_royal_oud_parfum_1795877456772.jpg',
+    description: 'Deep aged agarwood, warm amber, and smoky spice layered in a high-concentration extrait.',
+    sizes: ['100ml'],
+    colors: ['Amber Gold'],
+    stock: 22,
+    weight_kg: 0.5,
+    rating_avg: 4.9,
+    rating_count: 41,
+    badge: 'Trending',
+    specs: {},
+    delivery_info: '2-3 working days across Pakistan',
+    return_info: '7-day exchange policy',
+    created_at: '2026-11-08T10:00:00.000Z',
+  },
+  {
+    id: 4,
+    sku: 'AVZ-BTY-004',
+    name: '24K Saffron Radiance Elixir',
+    brand: 'Avenzo Atelier',
+    category_slug: 'beauty',
+    subcategory: 'Gold Elixirs',
+    selling_price_pkr: 14500,
+    original_price_pkr: 17000,
+    image_url: '/src/assets/images/product_gold_elixir_1795879474892.jpg',
+    description: 'Concentrated botanical serum formulated for luminous hydration and smooth skin texture.',
+    sizes: ['50ml'],
+    colors: ['Gold'],
+    stock: 15,
+    weight_kg: 0.3,
+    rating_avg: 4.7,
+    rating_count: 19,
+    badge: 'Deal',
+    specs: {},
+    delivery_info: '2-3 working days across Pakistan',
+    return_info: '7-day exchange policy',
+    created_at: '2026-11-10T10:00:00.000Z',
+  },
+  {
+    id: 5,
+    sku: 'AVZ-ELC-005',
+    name: 'Obsidian Studio Acoustic Set',
+    brand: 'Avenzo Acoustics',
+    category_slug: 'electronics',
+    subcategory: 'Obsidian Audio',
+    selling_price_pkr: 29500,
+    original_price_pkr: 29500,
+    image_url: '/src/assets/images/product_obsidian_audio_1795879473962.jpg',
+    description: 'Anodized matte-black acoustic hardware designed with balanced clarity and minimalist poise.',
+    sizes: ['Standard'],
+    colors: ['Obsidian'],
+    stock: 9,
+    weight_kg: 1.1,
+    rating_avg: 4.8,
+    rating_count: 15,
+    badge: 'New Arrival',
+    specs: {},
+    delivery_info: '2-3 working days across Pakistan',
+    return_info: '7-day exchange policy',
+    created_at: '2026-11-12T10:00:00.000Z',
+  },
+  {
+    id: 6,
+    sku: 'AVZ-GFT-006',
+    name: 'Royal Heritage Gift Coffret',
+    brand: 'Avenzo Gifts',
+    category_slug: 'gifts',
+    subcategory: 'Luxury Coffrets',
+    selling_price_pkr: 24000,
+    original_price_pkr: 27500,
+    image_url: '/src/assets/images/product_luxury_coffret_1795880260619.jpg',
+    description: 'Presented in a black-and-gold keepsake box ideal for weddings, milestones, and executive gifting.',
+    sizes: ['Gift Set'],
+    colors: ['Black & Gold'],
+    stock: 14,
+    weight_kg: 1.0,
+    rating_avg: 4.9,
+    rating_count: 23,
+    badge: 'Exclusive',
+    specs: {},
+    delivery_info: '2-3 working days across Pakistan',
+    return_info: '7-day exchange policy',
+    created_at: '2026-11-14T10:00:00.000Z',
+  },
+] as unknown as Product[];
+
+const FALLBACK_REVIEWS: ReviewBannerItem[] = [
+  {
+    id: 1,
+    author_name: 'Bilal Siddiqui · Lahore',
+    rating: 5,
+    comment: 'Ordered on WhatsApp with Cash on Delivery — arrived neatly packed with strong projection.',
+    product_name: 'Oud Majestic Extrait 100ml',
+  },
+  {
+    id: 2,
+    author_name: 'Hira Kamran · Karachi',
+    rating: 5,
+    comment: 'Clean black-and-gold presentation and responsive WhatsApp order confirmation.',
+    product_name: 'Atelier Full-Grain Leather Tote',
+  },
+  {
+    id: 3,
+    author_name: 'Usman Tariq · Islamabad',
+    rating: 5,
+    comment: 'Solid wrist presence and fast dispatch across Pakistan.',
+    product_name: 'Obsidian Royal Chronograph',
+  },
+];
 
 const CATEGORY_SHOWCASE_IMAGES: Record<string, string> = {
   watches: '/src/assets/images/product_chronograph_watch_1795877456897.jpg',
@@ -111,9 +290,9 @@ function fuzzyMatch(haystack: string, needle: string): boolean {
 
 export default function App() {
   const [settings, setSettings] = useState<SiteSettings>(FALLBACK_SETTINGS);
-  const [categories, setCategories] = useState<Category[]>([]);
-  const [products, setProducts] = useState<Product[]>([]);
-  const [reviews, setReviews] = useState<ReviewBannerItem[]>([]);
+  const [categories, setCategories] = useState<Category[]>(FALLBACK_CATEGORIES);
+  const [products, setProducts] = useState<Product[]>(FALLBACK_PRODUCTS);
+  const [reviews, setReviews] = useState<ReviewBannerItem[]>(FALLBACK_REVIEWS);
   const [loadingStore, setLoadingStore] = useState(true);
 
   const [country] = useState<CountryCode>('PK');
@@ -192,20 +371,27 @@ export default function App() {
         headers.Authorization = `Bearer ${authToken}`;
       }
       const res = await fetch('/api/storefront/bootstrap', { headers });
-      const data = await res.json();
-      if (res.ok) {
-        const incoming = data.settings || FALLBACK_SETTINGS;
-        setSettings({
-          ...incoming,
-          active_countries: ['PK'],
-          currency_rates_from_pkr: { PKR: 1, USD: 1, GBP: 1, AED: 1, EUR: 1, SAR: 1 },
-        });
-        setCategories(data.categories || []);
-        setProducts(data.products || []);
-        setReviews(data.reviews || []);
+      if (!res.ok) {
+        setCategories((prev) => (prev.length > 0 ? prev : FALLBACK_CATEGORIES));
+        setProducts((prev) => (prev.length > 0 ? prev : FALLBACK_PRODUCTS));
+        setReviews((prev) => (prev.length > 0 ? prev : FALLBACK_REVIEWS));
+        return;
       }
+      const data = await res.json();
+      const incoming = data.settings || FALLBACK_SETTINGS;
+      setSettings({
+        ...FALLBACK_SETTINGS,
+        ...incoming,
+        active_countries: ['PK'],
+        currency_rates_from_pkr: { PKR: 1, USD: 1, GBP: 1, AED: 1, EUR: 1, SAR: 1 },
+      });
+      setCategories(Array.isArray(data.categories) && data.categories.length > 0 ? data.categories : FALLBACK_CATEGORIES);
+      setProducts(Array.isArray(data.products) && data.products.length > 0 ? data.products : FALLBACK_PRODUCTS);
+      setReviews(Array.isArray(data.reviews) && data.reviews.length > 0 ? data.reviews : FALLBACK_REVIEWS);
     } catch {
-      // Keep fallback settings if offline or API is starting up
+      setCategories((prev) => (prev.length > 0 ? prev : FALLBACK_CATEGORIES));
+      setProducts((prev) => (prev.length > 0 ? prev : FALLBACK_PRODUCTS));
+      setReviews((prev) => (prev.length > 0 ? prev : FALLBACK_REVIEWS));
     } finally {
       setLoadingStore(false);
     }
@@ -234,7 +420,7 @@ export default function App() {
         if (data.user) setUser(data.user);
       }
     } catch {
-      // Ignore transient refresh error
+      // Ignore transient refresh error in static/offline mode
     }
   }, [authToken]);
 
@@ -304,6 +490,8 @@ export default function App() {
         if (Array.isArray(data.wishlistIds) && data.wishlistIds.length > 0) {
           setWishlistIds((prev) => Array.from(new Set([...data.wishlistIds!, ...prev])));
         }
+      } catch {
+        // Ignore offline bag sync failure
       } finally {
         if (active) setBagSynced(true);
       }
@@ -349,6 +537,7 @@ export default function App() {
       '@type': 'Organization',
       name: 'AVENZO LUXE',
       slogan: 'Beyond Luxury. Beyond Style.',
+      telephone: '+923048344478',
       url: window.location.origin,
       areaServed: ['PK'],
     });
@@ -595,14 +784,19 @@ export default function App() {
 
   async function handleNewsletter(e: React.FormEvent) {
     e.preventDefault();
-    const res = await fetch('/api/newsletter', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: newsletterEmail }),
-    });
-    const data = await res.json();
-    setNewsletterMsg(data.message || data.error || '');
-    if (res.ok) setNewsletterEmail('');
+    try {
+      const res = await fetch('/api/newsletter', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: newsletterEmail }),
+      });
+      const data = await res.json();
+      setNewsletterMsg(data.message || data.error || 'Subscribed to Private Dispatch List.');
+      if (res.ok) setNewsletterEmail('');
+    } catch {
+      setNewsletterMsg('Request noted. For instant updates, message us on WhatsApp at 0304 8344478.');
+      setNewsletterEmail('');
+    }
   }
 
   if (viewMode === 'admin' && user && authToken && (user.role === 'super_admin' || user.role === 'staff')) {
@@ -1199,12 +1393,14 @@ export default function App() {
                 >
                   {settings.hero_cta_label || copy.shopNow}
                 </button>
-                <button
-                  onClick={() => setAiOpen(true)}
+                <a
+                  href={`https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent('Assalam-o-Alaikum AVENZO LUXE, I need shopping assistance.')}`}
+                  target="_blank"
+                  rel="noreferrer"
                   className={`px-5 py-3.5 border ${activeTheme.heroSecondaryBorder} ${activeTheme.cardRadiusClass} text-xs font-medium inline-flex items-center gap-2 hover:bg-white/10 transition-colors whitespace-nowrap`}
                 >
-                  <Bot className="w-4 h-4" /> Ask Shopping Concierge
-                </button>
+                  <MessageCircle className="w-4 h-4" /> WhatsApp Concierge
+                </a>
               </div>
             </div>
           </div>
@@ -1239,12 +1435,14 @@ export default function App() {
                 >
                   {settings.hero_cta_label || copy.shopNow}
                 </button>
-                <button
-                  onClick={() => setAiOpen(true)}
+                <a
+                  href={`https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent('Assalam-o-Alaikum AVENZO LUXE, I need shopping assistance.')}`}
+                  target="_blank"
+                  rel="noreferrer"
                   className={`px-5 py-3.5 border border-white/30 text-white ${activeTheme.cardRadiusClass} text-xs font-medium inline-flex items-center gap-2 hover:bg-white/10 transition-colors whitespace-nowrap`}
                 >
-                  <Bot className="w-4 h-4" /> Ask Shopping Concierge
-                </button>
+                  <MessageCircle className="w-4 h-4" /> WhatsApp Concierge
+                </a>
               </div>
             </div>
           </div>
@@ -1270,12 +1468,14 @@ export default function App() {
                 >
                   {settings.hero_cta_label || copy.shopNow}
                 </button>
-                <button
-                  onClick={() => setAiOpen(true)}
+                <a
+                  href={`https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent('Assalam-o-Alaikum AVENZO LUXE, I need shopping assistance.')}`}
+                  target="_blank"
+                  rel="noreferrer"
                   className={`px-5 py-3.5 border ${activeTheme.heroSecondaryBorder} ${activeTheme.cardRadiusClass} text-xs font-medium inline-flex items-center gap-2 hover:bg-white/10 transition-colors whitespace-nowrap`}
                 >
-                  <Bot className="w-4 h-4" /> Ask Shopping Concierge
-                </button>
+                  <MessageCircle className="w-4 h-4" /> WhatsApp Concierge
+                </a>
               </div>
             </div>
             <div className="lg:col-span-6">
@@ -1317,12 +1517,14 @@ export default function App() {
                 >
                   {settings.hero_cta_label || copy.shopNow}
                 </button>
-                <button
-                  onClick={() => setAiOpen(true)}
+                <a
+                  href={`https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent('Assalam-o-Alaikum AVENZO LUXE, I need shopping assistance.')}`}
+                  target="_blank"
+                  rel="noreferrer"
                   className={`px-5 py-3.5 border ${activeTheme.heroSecondaryBorder} ${activeTheme.cardRadiusClass} text-xs font-medium inline-flex items-center gap-2 hover:bg-white/10 transition-colors whitespace-nowrap`}
                 >
-                  <Bot className="w-4 h-4" /> Ask Shopping Concierge
-                </button>
+                  <MessageCircle className="w-4 h-4" /> WhatsApp Concierge
+                </a>
               </div>
             </div>
 
@@ -1696,7 +1898,7 @@ export default function App() {
               No Products Published Yet
             </p>
             <p className={`text-xs ${activeTheme.mutedText} max-w-md mx-auto leading-relaxed`}>
-              All existing items have been removed. Upload your Markaz / supplier CSV batch or publish new products from the Executive Admin Dashboard to populate your storefront.
+              Upload your product catalog or message us on WhatsApp at 0304 8344478 for custom sourcing.
             </p>
           </div>
         ) : filteredProducts.length === 0 ? (
@@ -2021,7 +2223,7 @@ export default function App() {
                   <Truck className="w-5 h-5 text-[#D6AD55]" />
                   <h3 className="font-semibold text-sm">Insured Nationwide Delivery</h3>
                   <p className="text-white/70 leading-relaxed">
-                    Reliable courier dispatch across Pakistan with Cash on Delivery and live order tracking.
+                    Reliable courier dispatch across Pakistan with Cash on Delivery and direct WhatsApp ordering.
                   </p>
                 </div>
                 <div className="space-y-2">
@@ -2032,10 +2234,10 @@ export default function App() {
                   </p>
                 </div>
                 <div className="space-y-2">
-                  <Bot className="w-5 h-5 text-[#D6AD55]" />
-                  <h3 className="font-semibold text-sm">Database-Grounded AI Concierge</h3>
+                  <MessageCircle className="w-5 h-5 text-[#D6AD55]" />
+                  <h3 className="font-semibold text-sm">Direct WhatsApp Desk</h3>
                   <p className="text-white/70 leading-relaxed">
-                    Instant sizing, checkout, and real courier tracking assistance powered by live store data.
+                    Instant sizing, availability, and Cash on Delivery order support on 0304 8344478.
                   </p>
                 </div>
               </div>
@@ -2072,12 +2274,12 @@ export default function App() {
               Beyond Luxury. Beyond Style. Flagship luxury e-commerce destination serving clients across Pakistan in PKR.
             </p>
             <a
-              href="https://wa.me/923000000000?text=Hello%20AVENZO%20LUXE%20Concierge"
+              href={`https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent('Assalam-o-Alaikum AVENZO LUXE Concierge')}`}
               target="_blank"
               rel="noreferrer"
               className={`inline-flex items-center gap-2 px-3.5 py-2 border ${activeTheme.border} ${activeTheme.pageText} font-medium`}
             >
-              <MessageCircle className="w-3.5 h-3.5 text-emerald-700" /> WhatsApp Concierge Desk
+              <MessageCircle className="w-3.5 h-3.5 text-emerald-700" /> WhatsApp Concierge (0304 8344478)
             </a>
           </div>
 
@@ -2218,14 +2420,16 @@ export default function App() {
         </div>
       )}
 
-      <button
-        onClick={() => setAiOpen(true)}
-        aria-label="Open AVENZO AI Concierge"
+      <a
+        href={`https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent('Assalam-o-Alaikum AVENZO LUXE, I would like assistance with an order.')}`}
+        target="_blank"
+        rel="noreferrer"
+        aria-label="Chat with AVENZO LUXE on WhatsApp"
         className="fixed bottom-5 right-5 z-40 px-4 py-3 bg-[#101010] text-white border border-[#D6AD55]/50 shadow-xl inline-flex items-center gap-2 text-xs font-medium hover:bg-[#242424] transition-colors"
       >
-        <Bot className="w-4 h-4 text-[#D6AD55]" />
-        <span>AI Concierge</span>
-      </button>
+        <MessageCircle className="w-4 h-4 text-[#D6AD55]" />
+        <span>WhatsApp Desk</span>
+      </a>
 
       <ProductDetailModal
         product={selectedProduct}

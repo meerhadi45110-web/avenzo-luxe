@@ -41,6 +41,23 @@
     font-family: 'Noto Sans Arabic', 'Inter', sans-serif;
   }
 
+  /* High-contrast text & placeholders for WhatsApp Checkout and form inputs */
+  input,
+  select,
+  textarea {
+    color: var(--avenzo-black) !important;
+    -webkit-text-fill-color: var(--avenzo-black) !important;
+    background-color: var(--avenzo-white) !important;
+    opacity: 1 !important;
+  }
+
+  input::placeholder,
+  textarea::placeholder {
+    color: #525252 !important;
+    -webkit-text-fill-color: #525252 !important;
+    opacity: 1 !important;
+  }
+
   /* Complete product & gallery images without cropping/zooming */
   .product-image,
   .product-card img,
@@ -61,6 +78,7 @@
     transition-duration: 0.01ms !important;
   }
 }
+
 .product-image,
 .product-card img,
 .gallery-image,
@@ -74,6 +92,7 @@
   max-width: 100% !important;
   max-height: 100% !important;
 }
+
 img,
 img:hover,
 a:hover img,
