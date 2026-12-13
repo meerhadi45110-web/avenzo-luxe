@@ -109,6 +109,99 @@ const ORDER_STATUSES: OrderStatus[] = [
   'Refunded',
 ];
 
+const DEFAULT_FALLBACK_SETTINGS = {
+  announcement_text: 'Insured courier delivery across Pakistan with Cash on Delivery · WhatsApp 0304 8344478',
+  announcement_visible: true,
+  hero_kicker: 'MAISON COLLECTION · SOLAR',
+  hero_headline: 'BEYOND LUXURY. BEYOND STYLE.',
+  hero_subheadline: 'Architectural timepieces, full-grain Italian leather, and rare oud formulations curated exclusively for collectors across Pakistan.',
+  hero_cta_label: 'EXPLORE THE COLLECTION',
+  hero_image_url: '/src/assets/images/hero_avenzo_editorial_1795877455509.jpg',
+  pk_standard_delivery_pkr: 650,
+  pk_free_shipping_threshold_pkr: 25000,
+  monthly_operating_expense_pkr: 145000,
+  active_countries: ['PK', 'AE', 'GB', 'US', 'SA'] as CountryCode[],
+  enabled_languages: LANGUAGES.map((l) => l.code) as LanguageCode[],
+  currency_rates_from_pkr: {
+    PKR: 1,
+    USD: 0.0036,
+    AED: 0.0132,
+    GBP: 0.0028,
+    SAR: 0.0135,
+    EUR: 0.0033,
+  } as Record<CurrencyCode, number>,
+  maintenance_mode: false,
+  homepage_theme_mode: 'auto_daily' as const,
+  homepage_theme_index: 0,
+  homepage_sections: {
+    featured_categories: true,
+    new_arrivals: true,
+    best_sellers: true,
+    trending: true,
+    deals: true,
+    brands: true,
+    recently_viewed: true,
+    recommendations: true,
+    benefits: true,
+    reviews: true,
+    gallery: true,
+  },
+  payment_gateways: [
+    { id: 'cod', name: 'Cash on Delivery (COD)', region: 'Pakistan', mode: 'Active Manual' },
+    { id: 'bank', name: 'Bank Transfer / IBFT', region: 'Pakistan', mode: 'Active Manual' },
+  ],
+  courier_partners: [
+    { id: 'tcs', name: 'TCS Priority', region: 'Pakistan', mode: 'Manual AWB' },
+    { id: 'leopards', name: 'Leopards Courier', region: 'Pakistan', mode: 'Manual AWB' },
+  ],
+} as unknown as SiteSettings;
+
+const DEFAULT_FALLBACK_KPIS = {
+  totalSalesPkr: 0,
+  todaysSalesPkr: 0,
+  estimatedProfitPkr: 0,
+  totalOrders: 0,
+  todaysOrders: 0,
+  pendingOrders: 0,
+  deliveredOrders: 0,
+  lowStockProducts: 0,
+  monthlyExpensePkr: 145000,
+} as unknown as DashboardKPIs;
+
+async function safeAdminFetch<T = Record<string, unknown>>(
+  path: string,
+  init: RequestInit = {}
+): Promise<{ ok: boolean; status: number; data: T | null; error?: string }> {
+  try {
+    const res = await fetch(path, init);
+    const text = await res.text();
+    let parsed: (T & { error?: string; message?: string }) | null = null;
+    if (text && text.trim().length > 0) {
+      try {
+        parsed = JSON.parse(text) as T & { error?: string; message?: string };
+      } catch {
+        parsed = null;
+      }
+    }
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        data: parsed,
+        error: parsed?.error || parsed?.message || `Request failed (${res.status})`,
+      };
+    }
+    return { ok: true, status: res.status, data: parsed };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      data: null,
+      error: err instanceof Error ? err.message : 'Network error',
+    };
+  }
+}
+
 export function AdminDashboard({
   user,
   authToken,
@@ -229,12 +322,47 @@ export function AdminDashboard({
   const loadOverview = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/admin/overview', {
+      if (authToken.startsWith('local-session-')) {
+        setKpis(DEFAULT_FALLBACK_KPIS);
+        setSettings(DEFAULT_FALLBACK_SETTINGS);
+        setCategories([
+          { id: 1, name: 'Watches', slug: 'watches', subcategories: ['Signature', 'Limited'], is_visible: true } as unknown as Category,
+          { id: 2, name: 'Bags', slug: 'bags', subcategories: ['Totes', 'Crossbody'], is_visible: true } as unknown as Category,
+          { id: 3, name: 'Perfumes', slug: 'perfumes', subcategories: ['Oud', 'Extrait'], is_visible: true } as unknown as Category,
+          { id: 4, name: 'Women', slug: 'women', subcategories: ['Couture', 'Ready-to-Wear'], is_visible: true } as unknown as Category,
+          { id: 5, name: 'Men', slug: 'men', subcategories: ['Tailoring', 'Essentials'], is_visible: true } as unknown as Category,
+        ]);
+        setNotice('Preview / local session active: showing executive console without live /api backend.');
+        return;
+      }
+
+      const res = await safeAdminFetch<{
+        kpis?: DashboardKPIs;
+        orders?: Order[];
+        products?: ProductWithSupplierSku[];
+        categories?: Category[];
+        suppliers?: Supplier[];
+        sellers?: Seller[];
+        approvals?: AdminApproval[];
+        auditLogs?: AuditLog[];
+        aiLogs?: AiLog[];
+        backupLogs?: BackupRecord[];
+        coupons?: Coupon[];
+        tickets?: SupportTicket[];
+        staff?: StaffMember[];
+        settings?: SiteSettings;
+        categorySales?: Array<{ category: string; revenuePkr: number; units: number }>;
+        productHistory?: AuditLog[];
+        customers?: CustomerSummary[];
+        supplierOrders?: SupplierOrderRecord[];
+        conversionStats?: ConversionStats;
+      }>('/api/admin/overview', {
         headers: { Authorization: `Bearer ${authToken}` },
       });
-      const data = await res.json();
-      if (res.ok) {
-        setKpis(data.kpis);
+
+      if (res.ok && res.data) {
+        const data = res.data;
+        setKpis(data.kpis || DEFAULT_FALLBACK_KPIS);
         const loadedOrders: Order[] = data.orders || [];
         setOrders(loadedOrders);
         setOrderEdits(
@@ -267,14 +395,16 @@ export function AdminDashboard({
         setCoupons(data.coupons || []);
         setTickets(data.tickets || []);
         setStaff(data.staff || []);
-        setSettings(data.settings || null);
+        setSettings(data.settings || DEFAULT_FALLBACK_SETTINGS);
         setCategorySales(data.categorySales || []);
         setProductHistory(data.productHistory || []);
         setCustomers(data.customers || []);
         setSupplierOrders(data.supplierOrders || []);
         setConversionStats(data.conversionStats || null);
       } else {
-        setNotice(data.error || 'Failed to load admin console.');
+        setKpis(DEFAULT_FALLBACK_KPIS);
+        setSettings(DEFAULT_FALLBACK_SETTINGS);
+        setNotice(res.error || 'Failed to load live admin API — running in standalone preview mode.');
       }
     } finally {
       setLoading(false);
@@ -292,7 +422,7 @@ export function AdminDashboard({
     }
     setAiDrafting(true);
     try {
-      const res = await fetch('/api/ai/assist', {
+      const res = await safeAdminFetch<{ reply?: string }>('/api/ai/assist', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
         body: JSON.stringify({
@@ -300,12 +430,11 @@ export function AdminDashboard({
           prompt: `Write a concise 2-sentence luxury product description and 4 SEO keywords for "${newName}" in category "${newCat}".`,
         }),
       });
-      const data = await res.json();
-      if (res.ok) {
-        setNewDesc(data.reply);
+      if (res.ok && res.data?.reply) {
+        setNewDesc(res.data.reply);
         setNotice('AI draft generated. Please review before publishing.');
       } else {
-        setNotice(data.error || 'AI Assistant unavailable.');
+        setNotice(res.error || 'AI Assistant unavailable.');
       }
     } finally {
       setAiDrafting(false);
@@ -367,7 +496,7 @@ export function AdminDashboard({
 
       for (let offset = 0; offset < dataLines.length; offset += chunkSize) {
         const chunkPayload = [header, ...dataLines.slice(offset, offset + chunkSize)].join('\n');
-        const res = await fetch('/api/admin/products/import-csv', {
+        const res = await safeAdminFetch<{ imported?: number; skipped?: number }>('/api/admin/products/import-csv', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
           body: JSON.stringify({
@@ -377,13 +506,12 @@ export function AdminDashboard({
             supplierName: csvSupplierName.trim() || undefined,
           }),
         });
-        const data = await res.json();
         if (!res.ok) {
-          setNotice(data.error || `CSV import stopped at row ${offset + 1}.`);
+          setNotice(res.error || `CSV import stopped at row ${offset + 1}.`);
           return;
         }
-        totalImported += Number(data.imported || 0);
-        totalSkipped += Number(data.skipped || 0);
+        totalImported += Number(res.data?.imported || 0);
+        totalSkipped += Number(res.data?.skipped || 0);
       }
 
       const markupSummary =
@@ -403,7 +531,7 @@ export function AdminDashboard({
     setNotice('');
     const draft = orderEdits[orderId];
     if (!draft) return;
-    const res = await fetch(`/api/admin/orders/${orderId}`, {
+    const res = await safeAdminFetch<{ requiresDualApproval?: boolean; message?: string; order?: Order }>(`/api/admin/orders/${orderId}`, {
       method: 'PATCH',
       headers: {
         'Content-Type': 'application/json',
@@ -418,21 +546,20 @@ export function AdminDashboard({
         note: draft.note,
       }),
     });
-    const data = await res.json();
     if (!res.ok) {
-      setNotice(data.error || 'Failed to update order.');
+      setNotice(res.error || 'Failed to update order.');
       return;
     }
-    if (data.requiresDualApproval) {
-      setNotice(data.message);
+    if (res.data?.requiresDualApproval) {
+      setNotice(res.data.message || 'Dual approval required.');
     } else {
-      setNotice(`Order ${data.order.order_code} updated (${draft.order_status} · ${draft.courier_name}).`);
+      setNotice(`Order ${res.data?.order?.order_code || orderId} updated (${draft.order_status} · ${draft.courier_name}).`);
     }
     loadOverview();
   }
 
   async function adjustProduct(productId: number, stock: number, price: number, status?: Product['status']) {
-    const res = await fetch(`/api/admin/products/${productId}`, {
+    const res = await safeAdminFetch(`/api/admin/products/${productId}`, {
       method: 'PATCH',
       headers: {
         'Content-Type': 'application/json',
@@ -448,7 +575,7 @@ export function AdminDashboard({
   }
 
   async function deleteProduct(productId: number, sku: string) {
-    const res = await fetch(`/api/admin/products/${productId}`, {
+    const res = await safeAdminFetch(`/api/admin/products/${productId}`, {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${authToken}` },
     });
@@ -457,30 +584,28 @@ export function AdminDashboard({
       loadOverview();
       onSettingsUpdated();
     } else {
-      const data = await res.json();
-      setNotice(data.error || 'Could not remove product.');
+      setNotice(res.error || 'Could not remove product.');
     }
   }
 
   async function clearAllProducts() {
-    const res = await fetch('/api/admin/products', {
+    const res = await safeAdminFetch<{ removedCount?: number }>('/api/admin/products', {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${authToken}` },
     });
-    const data = await res.json();
     if (res.ok) {
       setConfirmClearCatalog(false);
-      setNotice(`Removed all ${Number(data.removedCount || 0)} products from storefront.`);
+      setNotice(`Removed all ${Number(res.data?.removedCount || 0)} products from storefront.`);
       loadOverview();
       onSettingsUpdated();
     } else {
-      setNotice(data.error || 'Could not clear catalog.');
+      setNotice(res.error || 'Could not clear catalog.');
     }
   }
 
   async function createProduct(e: React.FormEvent) {
     e.preventDefault();
-    const res = await fetch('/api/admin/products', {
+    const res = await safeAdminFetch<{ product?: ProductWithSupplierSku }>('/api/admin/products', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -504,9 +629,8 @@ export function AdminDashboard({
         stock: Number(newStock),
       }),
     });
-    const data = await res.json();
-    if (!res.ok) {
-      setNotice(data.error || 'Could not create product.');
+    if (!res.ok || !res.data?.product) {
+      setNotice(res.error || 'Could not create product.');
       return;
     }
     setNewSku('');
@@ -519,13 +643,13 @@ export function AdminDashboard({
     setNewVideoUrl('');
     setNewAffiliateUrl('');
     setNewAffiliatePartner('');
-    setNotice(`Created SKU ${data.product.sku}${data.product.supplier_sku ? ` (Orig: ${data.product.supplier_sku})` : ''}.`);
+    setNotice(`Created SKU ${res.data.product.sku}${res.data.product.supplier_sku ? ` (Orig: ${res.data.product.supplier_sku})` : ''}.`);
     loadOverview();
     onSettingsUpdated();
   }
 
   async function moderateSeller(sellerId: number, status: 'Approved' | 'Suspended') {
-    const res = await fetch(`/api/admin/sellers/${sellerId}`, {
+    const res = await safeAdminFetch(`/api/admin/sellers/${sellerId}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
       body: JSON.stringify({ status }),
@@ -537,7 +661,7 @@ export function AdminDashboard({
   }
 
   async function toggleCategoryVisibility(cat: Category) {
-    await fetch(`/api/admin/categories/${cat.id}`, {
+    await safeAdminFetch(`/api/admin/categories/${cat.id}`, {
       method: 'PATCH',
       headers: {
         'Content-Type': 'application/json',
@@ -551,7 +675,7 @@ export function AdminDashboard({
 
   async function createCategory(e: React.FormEvent) {
     e.preventDefault();
-    const res = await fetch('/api/admin/categories', {
+    const res = await safeAdminFetch('/api/admin/categories', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
       body: JSON.stringify({
@@ -559,9 +683,8 @@ export function AdminDashboard({
         subcategories: catSubs.split(',').map((s) => s.trim()).filter(Boolean),
       }),
     });
-    const data = await res.json();
     if (!res.ok) {
-      setNotice(data.error || 'Could not add category.');
+      setNotice(res.error || 'Could not add category.');
       return;
     }
     setCatName('');
@@ -571,7 +694,7 @@ export function AdminDashboard({
   }
 
   async function saveEditedCategory(catId: number) {
-    const res = await fetch(`/api/admin/categories/${catId}`, {
+    const res = await safeAdminFetch(`/api/admin/categories/${catId}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
       body: JSON.stringify({
@@ -579,9 +702,8 @@ export function AdminDashboard({
         subcategories: editCatSubs.split(',').map((s) => s.trim()).filter(Boolean),
       }),
     });
-    const data = await res.json();
     if (!res.ok) {
-      setNotice(data.error || 'Could not update category.');
+      setNotice(res.error || 'Could not update category.');
       return;
     }
     setEditingCategoryId(null);
@@ -605,7 +727,7 @@ export function AdminDashboard({
     const cleanSupplierSku = String(editingProduct.supplier_sku || '').trim().toUpperCase();
     setSavingEdit(true);
     try {
-      const res = await fetch(`/api/admin/products/${editingProduct.id}`, {
+      const res = await safeAdminFetch<{ product?: ProductWithSupplierSku }>(`/api/admin/products/${editingProduct.id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
         body: JSON.stringify({
@@ -618,18 +740,15 @@ export function AdminDashboard({
           variants: parsedVariants,
         }),
       });
-      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setNotice(data.error || 'Could not save product changes.');
+        setNotice(res.error || 'Could not save product changes.');
         return;
       }
-      const savedOrig = data.product?.supplier_sku || cleanSupplierSku || 'none';
-      setNotice(`Updated SKU ${data.product?.sku || editingProduct.sku} · Original Code: ${savedOrig}.`);
+      const savedOrig = res.data?.product?.supplier_sku || cleanSupplierSku || 'none';
+      setNotice(`Updated SKU ${res.data?.product?.sku || editingProduct.sku} · Original Code: ${savedOrig}.`);
       setEditingProduct(null);
       await loadOverview();
       onSettingsUpdated();
-    } catch (err) {
-      setNotice(err instanceof Error ? err.message : 'Network error while saving product.');
     } finally {
       setSavingEdit(false);
     }
@@ -637,7 +756,7 @@ export function AdminDashboard({
 
   async function createCoupon(e: React.FormEvent) {
     e.preventDefault();
-    const res = await fetch('/api/admin/coupons', {
+    const res = await safeAdminFetch('/api/admin/coupons', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
       body: JSON.stringify({
@@ -647,9 +766,8 @@ export function AdminDashboard({
         min_order_pkr: Number(cpMin),
       }),
     });
-    const data = await res.json();
     if (!res.ok) {
-      setNotice(data.error || 'Could not create coupon.');
+      setNotice(res.error || 'Could not create coupon.');
       return;
     }
     setCpCode('');
@@ -658,7 +776,7 @@ export function AdminDashboard({
   }
 
   async function toggleCoupon(code: string, is_active: boolean) {
-    await fetch(`/api/admin/coupons/${encodeURIComponent(code)}`, {
+    await safeAdminFetch(`/api/admin/coupons/${encodeURIComponent(code)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
       body: JSON.stringify({ is_active }),
@@ -668,7 +786,7 @@ export function AdminDashboard({
 
   async function replyTicket(id: number, status: 'Replied' | 'Closed') {
     const admin_reply = ticketReplies[id] ?? '';
-    await fetch(`/api/admin/tickets/${id}`, {
+    await safeAdminFetch(`/api/admin/tickets/${id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
       body: JSON.stringify({ status, admin_reply }),
@@ -679,14 +797,13 @@ export function AdminDashboard({
 
   async function createStaff(e: React.FormEvent) {
     e.preventDefault();
-    const res = await fetch('/api/admin/staff', {
+    const res = await safeAdminFetch('/api/admin/staff', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
       body: JSON.stringify({ full_name: staffName, email: staffEmail, password: staffPass }),
     });
-    const data = await res.json();
     if (!res.ok) {
-      setNotice(data.error || 'Could not create staff user.');
+      setNotice(res.error || 'Could not create staff user.');
       return;
     }
     setStaffName('');
@@ -697,7 +814,7 @@ export function AdminDashboard({
   }
 
   async function toggleStaff(id: number, is_active: boolean) {
-    const res = await fetch(`/api/admin/staff/${id}`, {
+    const res = await safeAdminFetch(`/api/admin/staff/${id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
       body: JSON.stringify({ is_active }),
@@ -707,7 +824,7 @@ export function AdminDashboard({
 
   async function createSupplier(e: React.FormEvent) {
     e.preventDefault();
-    const res = await fetch('/api/admin/suppliers', {
+    const res = await safeAdminFetch('/api/admin/suppliers', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -731,7 +848,7 @@ export function AdminDashboard({
 
   async function decideApproval(id: number, decision: 'Approved' | 'Rejected') {
     setNotice('');
-    const res = await fetch(`/api/admin/approvals/${id}/decide`, {
+    const res = await safeAdminFetch(`/api/admin/approvals/${id}/decide`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -739,9 +856,8 @@ export function AdminDashboard({
       },
       body: JSON.stringify({ decision }),
     });
-    const data = await res.json();
     if (!res.ok) {
-      setNotice(data.error || 'Decision could not be recorded.');
+      setNotice(res.error || 'Decision could not be recorded.');
       return;
     }
     setNotice(`Dual-owner request #${id} ${decision.toLowerCase()}.`);
@@ -752,7 +868,7 @@ export function AdminDashboard({
   async function saveDesignSettings(e: React.FormEvent) {
     e.preventDefault();
     if (!settings) return;
-    const res = await fetch('/api/admin/settings', {
+    const res = await safeAdminFetch('/api/admin/settings', {
       method: 'PUT',
       headers: {
         'Content-Type': 'application/json',
@@ -768,21 +884,25 @@ export function AdminDashboard({
   }
 
   async function downloadProtected(url: string, filename: string) {
-    const res = await fetch(url, { headers: { Authorization: `Bearer ${authToken}` } });
-    if (!res.ok) return;
-    const blob = await res.blob();
-    const href = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = href;
-    a.download = filename;
-    a.click();
-    URL.revokeObjectURL(href);
-    loadOverview();
+    try {
+      const res = await fetch(url, { headers: { Authorization: `Bearer ${authToken}` } });
+      if (!res.ok) return;
+      const blob = await res.blob();
+      const href = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = href;
+      a.download = filename;
+      a.click();
+      URL.revokeObjectURL(href);
+      loadOverview();
+    } catch {
+      setNotice('Download unavailable in static preview mode.');
+    }
   }
 
   async function createSupplierPo(e: React.FormEvent) {
     e.preventDefault();
-    const res = await fetch('/api/admin/suppliers/orders', {
+    const res = await safeAdminFetch<{ po_code?: string }>('/api/admin/suppliers/orders', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
       body: JSON.stringify({
@@ -791,18 +911,17 @@ export function AdminDashboard({
         total_cost_pkr: Number(poCostPkr),
       }),
     });
-    const data = await res.json();
     if (!res.ok) {
-      setNotice(data.error || 'Could not create supplier PO.');
+      setNotice(res.error || 'Could not create supplier PO.');
       return;
     }
     setPoItemsSummary('');
-    setNotice(`Purchase order ${data.po_code} logged for supplier fulfillment.`);
+    setNotice(`Purchase order ${res.data?.po_code || ''} logged for supplier fulfillment.`);
     loadOverview();
   }
 
   async function updateSupplierPo(id: number, payment_status: string, fulfillment_status: string) {
-    const res = await fetch(`/api/admin/suppliers/orders/${id}`, {
+    const res = await safeAdminFetch(`/api/admin/suppliers/orders/${id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
       body: JSON.stringify({ payment_status, fulfillment_status }),
@@ -815,17 +934,20 @@ export function AdminDashboard({
 
   async function verifyBackupIntegrity() {
     setNotice('');
-    const res = await fetch('/api/admin/backup/verify', {
+    const res = await safeAdminFetch<{ status?: string; checkedAt?: string; counts?: Record<string, number> }>('/api/admin/backup/verify', {
       method: 'POST',
       headers: { Authorization: `Bearer ${authToken}` },
     });
-    const data = await res.json();
-    if (!res.ok) {
-      setNotice(data.error || 'Backup verification failed.');
+    if (!res.ok || !res.data) {
+      setNotice(res.error || 'Backup verification unavailable in preview mode.');
       return;
     }
-    setIntegrityResult({ status: data.status, checkedAt: data.checkedAt, counts: data.counts });
-    setNotice(`Database integrity test passed: ${data.status}`);
+    setIntegrityResult({
+      status: res.data.status || 'Verified',
+      checkedAt: res.data.checkedAt || new Date().toISOString(),
+      counts: res.data.counts,
+    });
+    setNotice(`Database integrity test passed: ${res.data.status || 'Verified'}`);
     loadOverview();
   }
 
@@ -2509,7 +2631,7 @@ export function AdminDashboard({
                       <button
                         type="button"
                         onClick={async () => {
-                          await fetch('/api/admin/settings', {
+                          await safeAdminFetch('/api/admin/settings', {
                             method: 'PUT',
                             headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
                             body: JSON.stringify({ maintenance_mode: !settings.maintenance_mode }),

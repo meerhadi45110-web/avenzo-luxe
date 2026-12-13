@@ -40,6 +40,76 @@ import { LANGUAGES, UI_COPY, formatMoney, translateCategoryName } from './utils/
 import { HOMEPAGE_THEMES, getDailyThemeIndex, resolveHomepageTheme } from './utils/homepageThemes';
 
 const WHATSAPP_NUMBER = '923048344478'; // 0304 8344478
+const EXTRA_PRODUCTS_STORAGE_KEY = 'avenzo_extra_products_v1';
+const ADMIN_UNLOCK_STORAGE_KEY = 'avenzo_admin_unlocked_v1';
+
+const RAW_API_BASE_URL =
+  (typeof import.meta !== 'undefined' &&
+    (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_API_BASE_URL) ||
+  (typeof window !== 'undefined'
+    ? (window as unknown as { __API_BASE_URL__?: string }).__API_BASE_URL__
+    : '') ||
+  '';
+
+const API_BASE_URL = RAW_API_BASE_URL.replace(/\/+$/, '');
+
+function resolveApiUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  return API_BASE_URL ? `${API_BASE_URL}${normalizedPath}` : normalizedPath;
+}
+
+interface SafeJsonResponse<T = Record<string, unknown>> {
+  ok: boolean;
+  status: number;
+  data: T | null;
+  error?: string;
+}
+
+async function safeApiFetch<T = Record<string, unknown>>(
+  path: string,
+  init: RequestInit = {}
+): Promise<SafeJsonResponse<T>> {
+  const url = resolveApiUrl(path);
+  try {
+    const response = await fetch(url, init);
+    const rawText = await response.text();
+    let parsed: (T & { message?: string; error?: string }) | null = null;
+
+    if (rawText && rawText.trim().length > 0) {
+      try {
+        parsed = JSON.parse(rawText) as T & { message?: string; error?: string };
+      } catch {
+        parsed = null;
+      }
+    }
+
+    if (!response.ok) {
+      return {
+        ok: false,
+        status: response.status,
+        data: parsed,
+        error:
+          parsed?.message ||
+          parsed?.error ||
+          `API returned status ${response.status} for ${path}.`,
+      };
+    }
+
+    return {
+      ok: true,
+      status: response.status,
+      data: parsed,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      data: null,
+      error: err instanceof Error ? err.message : 'Network error',
+    };
+  }
+}
 
 interface ReviewBannerItem {
   id: number;
@@ -50,7 +120,8 @@ interface ReviewBannerItem {
 }
 
 const FALLBACK_SETTINGS: SiteSettings = {
-  announcement_text: 'Insured courier delivery across Pakistan with Cash on Delivery · WhatsApp 0304 8344478',
+  announcement_text:
+    'Insured courier delivery across Pakistan with Cash on Delivery · WhatsApp 0304 8344478',
   announcement_visible: true,
   hero_kicker: 'Autumn / Winter Maison Collection',
   hero_headline: 'Beyond Luxury. Beyond Style.',
@@ -95,6 +166,8 @@ const FALLBACK_CATEGORIES = [
   { id: 9, slug: 'home-living', name: 'Home & Living', description: '', is_visible: 1, sort_order: 9, subcategories: ['Travertine Candles', 'Decor'] },
   { id: 10, slug: 'gifts', name: 'Gifts', description: '', is_visible: 1, sort_order: 10, subcategories: ['Luxury Coffrets', 'Presentation Sets'] },
 ] as unknown as Category[];
+
+const CUSTOM_CATALOG_PRODUCTS: Array<Partial<Product> & { name: string; selling_price_pkr: number }> = [];
 
 const FALLBACK_PRODUCTS = [
   {
@@ -1157,6 +1230,64 @@ const FALLBACK_PRODUCTS = [
   },
 ] as unknown as Product[];
 
+function normalizeAddedProduct(
+  raw: Partial<Product> & { name: string; selling_price_pkr: number },
+  nextId: number
+): Product {
+  const numId = typeof raw.id === 'number' && raw.id > 0 ? raw.id : nextId;
+  return {
+    id: numId,
+    sku: raw.sku || `AVENZOLUXE${String(numId).padStart(4, '0')}`,
+    name: raw.name,
+    brand: raw.brand || 'AVENZO LUXE',
+    category_slug: raw.category_slug || 'gifts',
+    subcategory: raw.subcategory || 'Luxury Coffrets',
+    selling_price_pkr: Number(raw.selling_price_pkr) || 1999,
+    original_price_pkr: Number(raw.original_price_pkr ?? raw.selling_price_pkr) || 1999,
+    image_url:
+      raw.image_url ||
+      'https://images.unsplash.com/photo-1523293182086-7651a899d37f?auto=format&fit=crop&w=900&q=80',
+    description:
+      raw.description ||
+      'Curated AVENZO LUXE piece available with Cash on Delivery across Pakistan.',
+    sizes: Array.isArray(raw.sizes) && raw.sizes.length > 0 ? raw.sizes : ['Standard'],
+    colors: Array.isArray(raw.colors) && raw.colors.length > 0 ? raw.colors : ['Signature'],
+    stock: typeof raw.stock === 'number' ? raw.stock : 25,
+    weight_kg: typeof raw.weight_kg === 'number' ? raw.weight_kg : 0.5,
+    rating_avg: typeof raw.rating_avg === 'number' ? raw.rating_avg : 5.0,
+    rating_count: typeof raw.rating_count === 'number' ? raw.rating_count : 10,
+    badge: raw.badge || 'New Arrival',
+    specs: raw.specs || {},
+    delivery_info: raw.delivery_info || 'Standard 2-4 day insured courier',
+    return_info: raw.return_info || '7-Day Easy Return & Exchange',
+    created_at: raw.created_at || new Date().toISOString(),
+  } as unknown as Product;
+}
+
+function getInitialCatalogProducts(): Product[] {
+  let storedExtras: Array<Partial<Product> & { name: string; selling_price_pkr: number }> = [];
+  if (typeof window !== 'undefined') {
+    try {
+      const raw = window.localStorage.getItem(EXTRA_PRODUCTS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) storedExtras = parsed;
+      }
+    } catch {
+      storedExtras = [];
+    }
+  }
+
+  const combined = [...FALLBACK_PRODUCTS, ...CUSTOM_CATALOG_PRODUCTS, ...storedExtras];
+  const maxExistingId = Math.max(63, ...FALLBACK_PRODUCTS.map((p) => Number(p.id) || 0));
+  let runningId = maxExistingId + 1;
+
+  return combined.map((item, idx) => {
+    if (idx < FALLBACK_PRODUCTS.length) return item as Product;
+    return normalizeAddedProduct(item, runningId++);
+  });
+}
+
 const FALLBACK_REVIEWS: ReviewBannerItem[] = [
   {
     id: 1,
@@ -1211,7 +1342,7 @@ function fuzzyMatch(haystack: string, needle: string): boolean {
 export default function App() {
   const [settings, setSettings] = useState<SiteSettings>(FALLBACK_SETTINGS);
   const [categories, setCategories] = useState<Category[]>(FALLBACK_CATEGORIES);
-  const [products, setProducts] = useState<Product[]>(FALLBACK_PRODUCTS);
+  const [products, setProducts] = useState<Product[]>(() => getInitialCatalogProducts());
   const [reviews, setReviews] = useState<ReviewBannerItem[]>(FALLBACK_REVIEWS);
   const [loadingStore, setLoadingStore] = useState(true);
 
@@ -1225,7 +1356,9 @@ export default function App() {
   const [megaMenuOpen, setMegaMenuOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
-  const [searchQuery, setSearchQuery] = useState(() => new URLSearchParams(window.location.search).get('q') || '');
+  const [searchQuery, setSearchQuery] = useState(
+    () => new URLSearchParams(window.location.search).get('q') || ''
+  );
 
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [selectedSubcategory, setSelectedSubcategory] = useState<string>('all');
@@ -1237,12 +1370,48 @@ export default function App() {
   const [minRating, setMinRating] = useState<number>(0);
   const [inStockOnly, setInStockOnly] = useState(false);
   const [discountOnly, setDiscountOnly] = useState(false);
-  const [sortBy, setSortBy] = useState<'featured' | 'newest' | 'price_asc' | 'price_desc' | 'rating'>('featured');
+  const [sortBy, setSortBy] = useState<'featured' | 'newest' | 'price_asc' | 'price_desc' | 'rating'>(
+    'featured'
+  );
   const [routePath, setRoutePath] = useState<string>(() => window.location.pathname || '/');
 
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [user, setUser] = useState<UserProfile | null>(null);
   const [viewMode, setViewMode] = useState<'storefront' | 'admin'>('storefront');
+
+  // Hidden owner/admin button toggle: stays hidden for customers; toggleable by owner via Ctrl+Shift+A
+  const [ownerButtonUnlocked, setOwnerButtonUnlocked] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return window.localStorage.getItem(ADMIN_UNLOCK_STORAGE_KEY) === 'true';
+  });
+
+  const isPrivilegedStaff = Boolean(
+    user && (user.role === 'super_admin' || user.role === 'staff')
+  );
+  const showAdminButton = isPrivilegedStaff || ownerButtonUnlocked;
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'a') {
+        e.preventDefault();
+        setOwnerButtonUnlocked((prev) => {
+          const next = !prev;
+          try {
+            if (next) {
+              window.localStorage.setItem(ADMIN_UNLOCK_STORAGE_KEY, 'true');
+            } else {
+              window.localStorage.removeItem(ADMIN_UNLOCK_STORAGE_KEY);
+            }
+          } catch {
+            // ignore storage errors
+          }
+          return next;
+        });
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, []);
 
   const [cart, setCart] = useState<CartItem[]>([]);
   const [savedForLater, setSavedForLater] = useState<CartItem[]>([]);
@@ -1273,7 +1442,41 @@ export default function App() {
   const [newsletterEmail, setNewsletterEmail] = useState('');
   const [newsletterMsg, setNewsletterMsg] = useState('');
 
-  const canSeeSupplierSku = Boolean(user && (user.role === 'super_admin' || user.role === 'staff'));
+  const canSeeSupplierSku = isPrivilegedStaff;
+
+  const addFutureProducts = useCallback(
+    (newItems: Array<Partial<Product> & { name: string; selling_price_pkr: number }>) => {
+      if (!Array.isArray(newItems) || newItems.length === 0) return;
+      setProducts((prev) => {
+        const maxId = Math.max(63, ...prev.map((p) => Number(p.id) || 0));
+        let nextId = maxId + 1;
+        const normalized = newItems.map((item) => normalizeAddedProduct(item, nextId++));
+        const merged = [...prev, ...normalized];
+
+        if (typeof window !== 'undefined') {
+          try {
+            const existingSaved = JSON.parse(
+              window.localStorage.getItem(EXTRA_PRODUCTS_STORAGE_KEY) || '[]'
+            );
+            const updatedSaved = Array.isArray(existingSaved)
+              ? [...existingSaved, ...normalized]
+              : normalized;
+            window.localStorage.setItem(EXTRA_PRODUCTS_STORAGE_KEY, JSON.stringify(updatedSaved));
+          } catch {
+            // ignore storage quota errors
+          }
+        }
+        return merged;
+      });
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    (window as unknown as { AVENZO_ADD_PRODUCTS?: typeof addFutureProducts }).AVENZO_ADD_PRODUCTS =
+      addFutureProducts;
+  }, [addFutureProducts]);
 
   useEffect(() => {
     const onPopState = () => {
@@ -1290,14 +1493,21 @@ export default function App() {
       if (authToken) {
         headers.Authorization = `Bearer ${authToken}`;
       }
-      const res = await fetch('/api/storefront/bootstrap', { headers });
-      if (!res.ok) {
+      const res = await safeApiFetch<{
+        settings?: Partial<SiteSettings>;
+        categories?: Category[];
+        products?: Product[];
+        reviews?: ReviewBannerItem[];
+      }>('/api/storefront/bootstrap', { headers });
+
+      if (!res.ok || !res.data) {
         setCategories((prev) => (prev.length > 0 ? prev : FALLBACK_CATEGORIES));
-        setProducts((prev) => (prev.length > 0 ? prev : FALLBACK_PRODUCTS));
+        setProducts((prev) => (prev.length > 0 ? prev : getInitialCatalogProducts()));
         setReviews((prev) => (prev.length > 0 ? prev : FALLBACK_REVIEWS));
         return;
       }
-      const data = await res.json();
+
+      const data = res.data;
       const incoming = data.settings || FALLBACK_SETTINGS;
       setSettings({
         ...FALLBACK_SETTINGS,
@@ -1305,12 +1515,24 @@ export default function App() {
         active_countries: ['PK'],
         currency_rates_from_pkr: { PKR: 1, USD: 1, GBP: 1, AED: 1, EUR: 1, SAR: 1 },
       });
-      setCategories(Array.isArray(data.categories) && data.categories.length > 0 ? data.categories : FALLBACK_CATEGORIES);
-      setProducts(Array.isArray(data.products) && data.products.length > 0 ? data.products : FALLBACK_PRODUCTS);
-      setReviews(Array.isArray(data.reviews) && data.reviews.length > 0 ? data.reviews : FALLBACK_REVIEWS);
+      setCategories(
+        Array.isArray(data.categories) && data.categories.length > 0
+          ? data.categories
+          : FALLBACK_CATEGORIES
+      );
+      if (Array.isArray(data.products) && data.products.length > 0) {
+        const backendIds = new Set(data.products.map((p) => p.id));
+        const localExtras = getInitialCatalogProducts().filter((p) => !backendIds.has(p.id));
+        setProducts([...data.products, ...localExtras]);
+      } else {
+        setProducts((prev) => (prev.length > 0 ? prev : getInitialCatalogProducts()));
+      }
+      setReviews(
+        Array.isArray(data.reviews) && data.reviews.length > 0 ? data.reviews : FALLBACK_REVIEWS
+      );
     } catch {
       setCategories((prev) => (prev.length > 0 ? prev : FALLBACK_CATEGORIES));
-      setProducts((prev) => (prev.length > 0 ? prev : FALLBACK_PRODUCTS));
+      setProducts((prev) => (prev.length > 0 ? prev : getInitialCatalogProducts()));
       setReviews((prev) => (prev.length > 0 ? prev : FALLBACK_REVIEWS));
     } finally {
       setLoadingStore(false);
@@ -1331,16 +1553,11 @@ export default function App() {
 
   const refreshUserProfile = useCallback(async () => {
     if (!authToken) return;
-    try {
-      const res = await fetch('/api/auth/me', {
-        headers: { Authorization: `Bearer ${authToken}` },
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.user) setUser(data.user);
-      }
-    } catch {
-      // Ignore transient refresh error in static/offline mode
+    const res = await safeApiFetch<{ user?: UserProfile }>('/api/auth/me', {
+      headers: { Authorization: `Bearer ${authToken}` },
+    });
+    if (res.ok && res.data?.user) {
+      setUser(res.data.user);
     }
   }, [authToken]);
 
@@ -1352,69 +1569,67 @@ export default function App() {
     if (products.length === 0 || bagSynced) return;
     let active = true;
     (async () => {
-      try {
-        const res = await fetch('/api/account/bag-wishlist', {
-          headers: { Authorization: `Bearer ${authToken}` },
-        });
-        if (!res.ok || !active) {
-          if (active) setBagSynced(true);
-          return;
-        }
-        const data = (await res.json()) as {
-          cart?: Array<{
-            product_id: number;
-            quantity: number;
-            selectedSize: string;
-            selectedColor: string;
-            giftWrap: boolean;
-          }>;
-          wishlistIds?: number[];
-        };
-        const savedCart = Array.isArray(data.cart)
-          ? data.cart
-              .map((saved) => {
-                const product = products.find((p) => p.id === saved.product_id);
-                if (!product) return null;
-                return {
-                  product,
-                  quantity: Math.max(1, Number(saved.quantity || 1)),
-                  selectedSize: saved.selectedSize || product.sizes[0] || 'Standard',
-                  selectedColor: saved.selectedColor || product.colors[0] || 'Signature',
-                  giftWrap: Boolean(saved.giftWrap),
-                } as CartItem;
-              })
-              .filter((item): item is CartItem => Boolean(item))
-          : [];
-        if (savedCart.length > 0) {
-          setCart((prev) => {
-            const merged = [...savedCart];
-            for (const guestItem of prev) {
-              const existingIdx = merged.findIndex(
-                (it) =>
-                  it.product.id === guestItem.product.id &&
-                  it.selectedSize === guestItem.selectedSize &&
-                  it.selectedColor === guestItem.selectedColor
-              );
-              if (existingIdx >= 0) {
-                merged[existingIdx] = {
-                  ...merged[existingIdx],
-                  quantity: merged[existingIdx].quantity + guestItem.quantity,
-                };
-              } else {
-                merged.push(guestItem);
-              }
-            }
-            return merged;
-          });
-        }
-        if (Array.isArray(data.wishlistIds) && data.wishlistIds.length > 0) {
-          setWishlistIds((prev) => Array.from(new Set([...data.wishlistIds!, ...prev])));
-        }
-      } catch {
-        // Ignore offline bag sync failure
-      } finally {
-        if (active) setBagSynced(true);
+      const res = await safeApiFetch<{
+        cart?: Array<{
+          product_id: number;
+          quantity: number;
+          selectedSize: string;
+          selectedColor: string;
+          giftWrap: boolean;
+        }>;
+        wishlistIds?: number[];
+      }>('/api/account/bag-wishlist', {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+
+      if (!active) return;
+      if (!res.ok || !res.data) {
+        setBagSynced(true);
+        return;
       }
+
+      const data = res.data;
+      const savedCart = Array.isArray(data.cart)
+        ? data.cart
+            .map((saved) => {
+              const product = products.find((p) => p.id === saved.product_id);
+              if (!product) return null;
+              return {
+                product,
+                quantity: Math.max(1, Number(saved.quantity || 1)),
+                selectedSize: saved.selectedSize || product.sizes[0] || 'Standard',
+                selectedColor: saved.selectedColor || product.colors[0] || 'Signature',
+                giftWrap: Boolean(saved.giftWrap),
+              } as CartItem;
+            })
+            .filter((item): item is CartItem => Boolean(item))
+        : [];
+      if (savedCart.length > 0) {
+        setCart((prev) => {
+          const merged = [...savedCart];
+          for (const guestItem of prev) {
+            const existingIdx = merged.findIndex(
+              (it) =>
+                it.product.id === guestItem.product.id &&
+                it.selectedSize === guestItem.selectedSize &&
+                it.selectedColor === guestItem.selectedColor
+            );
+            if (existingIdx >= 0) {
+              merged[existingIdx] = {
+                ...merged[existingIdx],
+                quantity: merged[existingIdx].quantity + guestItem.quantity,
+              };
+            } else {
+              merged.push(guestItem);
+            }
+          }
+          return merged;
+        });
+      }
+      if (Array.isArray(data.wishlistIds) && data.wishlistIds.length > 0) {
+        setWishlistIds((prev) => Array.from(new Set([...data.wishlistIds!, ...prev])));
+      }
+      setBagSynced(true);
     })();
     return () => {
       active = false;
@@ -1422,7 +1637,7 @@ export default function App() {
   }, [authToken, products, bagSynced]);
 
   useEffect(() => {
-    if (!authToken || !bagSynced) return;
+    if (!authToken || !bagSynced || !API_BASE_URL) return;
     const payload = {
       cart: cart.map((it) => ({
         product_id: it.product.id,
@@ -1433,7 +1648,7 @@ export default function App() {
       })),
       wishlistIds,
     };
-    fetch('/api/account/bag-wishlist', {
+    safeApiFetch('/api/account/bag-wishlist', {
       method: 'PUT',
       headers: {
         'Content-Type': 'application/json',
@@ -1492,32 +1707,57 @@ export default function App() {
       if (selectedSubcategory !== 'all' && p.subcategory !== selectedSubcategory) return false;
       if (selectedBrand !== 'all' && p.brand !== selectedBrand) return false;
       if (priceBracket === 'under_35k' && p.selling_price_pkr >= 35000) return false;
-      if (priceBracket === 'mid' && (p.selling_price_pkr < 35000 || p.selling_price_pkr > 120000)) return false;
+      if (priceBracket === 'mid' && (p.selling_price_pkr < 35000 || p.selling_price_pkr > 120000))
+        return false;
       if (priceBracket === 'luxury' && p.selling_price_pkr <= 120000) return false;
       if (selectedSize !== 'all' && !p.sizes.includes(selectedSize)) return false;
       if (selectedColor !== 'all' && !p.colors.includes(selectedColor)) return false;
       if (minRating > 0 && p.rating_avg < minRating) return false;
-      if (discountOnly && p.original_price_pkr <= p.selling_price_pkr && p.badge !== 'Deal') return false;
+      if (
+        discountOnly &&
+        p.original_price_pkr <= p.selling_price_pkr &&
+        p.badge !== 'Deal'
+      )
+        return false;
       if (collectionFacet !== 'all') {
-        if (collectionFacet === 'deals' && p.original_price_pkr <= p.selling_price_pkr && p.badge !== 'Deal') return false;
+        if (
+          collectionFacet === 'deals' &&
+          p.original_price_pkr <= p.selling_price_pkr &&
+          p.badge !== 'Deal'
+        )
+          return false;
         if (collectionFacet === 'new' && p.badge !== 'New Arrival') return false;
         if (collectionFacet === 'bestsellers' && p.badge !== 'Best Seller') return false;
-        if (collectionFacet === 'trending' && p.badge !== 'Trending' && p.rating_avg < 4.7) return false;
-        if (collectionFacet === 'luxury' && p.badge !== 'Luxury' && p.selling_price_pkr < 120000) return false;
-        if (collectionFacet === 'limited' && p.badge !== 'Limited Edition' && p.badge !== 'Exclusive') return false;
+        if (collectionFacet === 'trending' && p.badge !== 'Trending' && p.rating_avg < 4.7)
+          return false;
+        if (collectionFacet === 'luxury' && p.badge !== 'Luxury' && p.selling_price_pkr < 120000)
+          return false;
+        if (
+          collectionFacet === 'limited' &&
+          p.badge !== 'Limited Edition' &&
+          p.badge !== 'Exclusive'
+        )
+          return false;
         if (collectionFacet === 'under_budget' && p.selling_price_pkr >= 35000) return false;
       }
       if (inStockOnly && p.stock <= 0) return false;
       if (searchQuery.trim()) {
-        const hay = `${p.name} ${p.brand} ${p.category_slug} ${p.subcategory} ${p.colors.join(' ')} ${p.sizes.join(' ')} ${p.selling_price_pkr}`;
+        const hay = `${p.name} ${p.brand} ${p.category_slug} ${p.subcategory} ${p.colors.join(
+          ' '
+        )} ${p.sizes.join(' ')} ${p.selling_price_pkr}`;
         if (!fuzzyMatch(hay, searchQuery)) return false;
       }
       return true;
     });
 
-    if (sortBy === 'newest') return [...list].sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id - a.id);
-    if (sortBy === 'price_asc') return [...list].sort((a, b) => a.selling_price_pkr - b.selling_price_pkr);
-    if (sortBy === 'price_desc') return [...list].sort((a, b) => b.selling_price_pkr - a.selling_price_pkr);
+    if (sortBy === 'newest')
+      return [...list].sort(
+        (a, b) => b.created_at.localeCompare(a.created_at) || b.id - a.id
+      );
+    if (sortBy === 'price_asc')
+      return [...list].sort((a, b) => a.selling_price_pkr - b.selling_price_pkr);
+    if (sortBy === 'price_desc')
+      return [...list].sort((a, b) => b.selling_price_pkr - a.selling_price_pkr);
     if (sortBy === 'rating') return [...list].sort((a, b) => b.rating_avg - a.rating_avg);
     return list;
   }, [
@@ -1547,7 +1787,10 @@ export default function App() {
   );
 
   const recentlyViewedProducts = useMemo(
-    () => recentlyViewedIds.map((id) => products.find((p) => p.id === id)).filter((p): p is Product => Boolean(p)),
+    () =>
+      recentlyViewedIds
+        .map((id) => products.find((p) => p.id === id))
+        .filter((p): p is Product => Boolean(p)),
     [products, recentlyViewedIds]
   );
 
@@ -1567,24 +1810,40 @@ export default function App() {
   );
 
   const trendingProducts = useMemo(
-    () => [...products].sort((a, b) => b.rating_count - a.rating_count || b.rating_avg - a.rating_avg).slice(0, 4),
+    () =>
+      [...products]
+        .sort((a, b) => b.rating_count - a.rating_count || b.rating_avg - a.rating_avg)
+        .slice(0, 4),
     [products]
   );
 
   const dealProducts = useMemo(
-    () => products.filter((p) => p.original_price_pkr > p.selling_price_pkr || p.badge === 'Deal').slice(0, 4),
+    () =>
+      products
+        .filter((p) => p.original_price_pkr > p.selling_price_pkr || p.badge === 'Deal')
+        .slice(0, 4),
     [products]
   );
 
   function openProduct(product: Product) {
     setSelectedProduct(product);
-    setRecentlyViewedIds((prev) => [product.id, ...prev.filter((id) => id !== product.id)].slice(0, 4));
+    setRecentlyViewedIds((prev) =>
+      [product.id, ...prev.filter((id) => id !== product.id)].slice(0, 4)
+    );
   }
 
-  function addToCart(product: Product, selectedSize: string, selectedColor: string, giftWrap = false) {
+  function addToCart(
+    product: Product,
+    selectedSize: string,
+    selectedColor: string,
+    giftWrap = false
+  ) {
     setCart((prev) => {
       const idx = prev.findIndex(
-        (it) => it.product.id === product.id && it.selectedSize === selectedSize && it.selectedColor === selectedColor
+        (it) =>
+          it.product.id === product.id &&
+          it.selectedSize === selectedSize &&
+          it.selectedColor === selectedColor
       );
       if (idx >= 0) {
         const copyCart = [...prev];
@@ -1607,21 +1866,28 @@ export default function App() {
   function recordSearch(term: string) {
     const clean = term.trim();
     if (!clean) return;
-    setRecentSearches((prev) => [clean, ...prev.filter((item) => item.toLowerCase() !== clean.toLowerCase())].slice(0, 6));
+    setRecentSearches((prev) =>
+      [clean, ...prev.filter((item) => item.toLowerCase() !== clean.toLowerCase())].slice(0, 6)
+    );
   }
 
   const speechSupported =
     typeof window !== 'undefined' &&
     Boolean(
-      (window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown }).SpeechRecognition ||
+      (window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown })
+        .SpeechRecognition ||
         (window as unknown as { webkitSpeechRecognition?: unknown }).webkitSpeechRecognition
     );
 
   function startVoiceSearch() {
     if (!speechSupported || voiceListening) return;
     const SpeechRec =
-      (window as unknown as { SpeechRecognition?: new () => unknown; webkitSpeechRecognition?: new () => unknown })
-        .SpeechRecognition ||
+      (
+        window as unknown as {
+          SpeechRecognition?: new () => unknown;
+          webkitSpeechRecognition?: new () => unknown;
+        }
+      ).SpeechRecognition ||
       (window as unknown as { webkitSpeechRecognition?: new () => unknown }).webkitSpeechRecognition;
     if (!SpeechRec) return;
     try {
@@ -1631,7 +1897,9 @@ export default function App() {
         onstart: (() => void) | null;
         onend: (() => void) | null;
         onerror: (() => void) | null;
-        onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onresult:
+          | ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void)
+          | null;
         start: () => void;
       };
       recognition.lang = language === 'ur' ? 'ur-PK' : language === 'ar' ? 'ar-SA' : 'en-US';
@@ -1691,7 +1959,9 @@ export default function App() {
   }
 
   function toggleWishlist(productId: number) {
-    setWishlistIds((prev) => (prev.includes(productId) ? prev.filter((id) => id !== productId) : [...prev, productId]));
+    setWishlistIds((prev) =>
+      prev.includes(productId) ? prev.filter((id) => id !== productId) : [...prev, productId]
+    );
   }
 
   function toggleCompare(product: Product) {
@@ -1704,22 +1974,24 @@ export default function App() {
 
   async function handleNewsletter(e: React.FormEvent) {
     e.preventDefault();
-    try {
-      const res = await fetch('/api/newsletter', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: newsletterEmail }),
-      });
-      const data = await res.json();
-      setNewsletterMsg(data.message || data.error || 'Subscribed to Private Dispatch List.');
-      if (res.ok) setNewsletterEmail('');
-    } catch {
-      setNewsletterMsg('Request noted. For instant updates, message us on WhatsApp at 0304 8344478.');
+    const res = await safeApiFetch<{ message?: string; error?: string }>('/api/newsletter', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: newsletterEmail }),
+    });
+    if (res.ok && res.data) {
+      setNewsletterMsg(res.data.message || 'Subscribed to Private Dispatch List.');
+      setNewsletterEmail('');
+    } else {
+      setNewsletterMsg(
+        res.data?.error ||
+          'Request noted. For instant updates, message us on WhatsApp at 0304 8344478.'
+      );
       setNewsletterEmail('');
     }
   }
 
-  if (viewMode === 'admin' && user && authToken && (user.role === 'super_admin' || user.role === 'staff')) {
+  if (viewMode === 'admin' && user && authToken && isPrivilegedStaff) {
     return (
       <>
         <AdminDashboard
@@ -1781,7 +2053,7 @@ export default function App() {
           onClick={() => setAuthOpen(true)}
           className="px-5 py-2.5 border border-white/25 text-xs hover:bg-white/10"
         >
-          Executive / Owner Sign In
+          Sign In
         </button>
         <AuthModal
           open={authOpen}
@@ -1793,6 +2065,10 @@ export default function App() {
           onAuthenticated={(tok, u) => {
             setAuthToken(tok);
             setUser(u);
+            if (u.role === 'super_admin' || u.role === 'staff') {
+              setAuthOpen(false);
+              setViewMode('admin');
+            }
           }}
           onLoggedOut={() => {
             setAuthToken(null);
@@ -1805,7 +2081,8 @@ export default function App() {
   }
 
   const cartCount = cart.reduce((sum, item) => sum + item.quantity, 0);
-  const heroImgSrc = settings.hero_image_url || '/src/assets/images/hero_avenzo_editorial_1795877455509.jpg';
+  const heroImgSrc =
+    settings.hero_image_url || '/src/assets/images/hero_avenzo_editorial_1795877455509.jpg';
   const selectInputClass = activeTheme.isDark
     ? `${activeTheme.surfaceBg} ${activeTheme.pageText} ${activeTheme.border}`
     : `bg-white ${activeTheme.pageText} ${activeTheme.border}`;
@@ -1818,7 +2095,9 @@ export default function App() {
       className={`min-h-screen flex flex-col transition-colors duration-300 ${activeTheme.pageBg} ${activeTheme.pageText}`}
     >
       {settings.announcement_visible && !announcementDismissed && (
-        <div className={`${activeTheme.heroSectionBg} ${activeTheme.heroText} text-[11px] px-4 py-2 flex items-center justify-center relative border-b ${activeTheme.border}`}>
+        <div
+          className={`${activeTheme.heroSectionBg} ${activeTheme.heroText} text-[11px] px-4 py-2 flex items-center justify-center relative border-b ${activeTheme.border}`}
+        >
           <p className="text-center truncate pr-6">{settings.announcement_text}</p>
           <button
             onClick={() => setAnnouncementDismissed(true)}
@@ -1830,7 +2109,9 @@ export default function App() {
         </div>
       )}
 
-      <header className={`sticky top-0 z-40 backdrop-blur border-b ${activeTheme.headerBg} ${activeTheme.headerText} ${activeTheme.border}`}>
+      <header
+        className={`sticky top-0 z-40 backdrop-blur border-b ${activeTheme.headerBg} ${activeTheme.headerText} ${activeTheme.border}`}
+      >
         <div className="max-w-[1400px] mx-auto px-5 sm:px-8 h-16 flex items-center justify-between gap-8">
           <div className="flex items-center gap-3">
             <button
@@ -1955,14 +2236,16 @@ export default function App() {
             >
               <Heart className="w-4 h-4" />
               {wishlistIds.length > 0 && (
-                <span className={`absolute top-1 right-1 text-[10px] font-mono-tabular font-semibold ${activeTheme.accentLabelText}`}>
+                <span
+                  className={`absolute top-1 right-1 text-[10px] font-mono-tabular font-semibold ${activeTheme.accentLabelText}`}
+                >
                   {wishlistIds.length}
                 </span>
               )}
             </button>
             <button
               onClick={() => setAuthOpen(true)}
-              aria-label="Account and Admin"
+              aria-label="Account"
               className={`h-9 px-2.5 flex items-center gap-1.5 text-xs font-medium ${activeTheme.headerText} hover:opacity-75 whitespace-nowrap shrink-0`}
             >
               <User className="w-4 h-4" />
@@ -1979,7 +2262,9 @@ export default function App() {
         </div>
 
         <div className={`hidden lg:block border-t ${activeTheme.border} ${activeTheme.stripBg}`}>
-          <div className={`max-w-[1400px] mx-auto px-8 h-9 flex items-center gap-5 overflow-x-auto text-[11px] font-medium ${activeTheme.stripText}`}>
+          <div
+            className={`max-w-[1400px] mx-auto px-8 h-9 flex items-center gap-5 overflow-x-auto text-[11px] font-medium ${activeTheme.stripText}`}
+          >
             {categories.map((cat) => (
               <button
                 key={cat.slug}
@@ -2139,7 +2424,9 @@ export default function App() {
                   e.preventDefault();
                   recordSearch(searchQuery);
                   setSearchOpen(false);
-                  const nextUrl = searchQuery.trim() ? `/search?q=${encodeURIComponent(searchQuery.trim())}` : '/';
+                  const nextUrl = searchQuery.trim()
+                    ? `/search?q=${encodeURIComponent(searchQuery.trim())}`
+                    : '/';
                   window.history.replaceState({}, '', nextUrl);
                   setRoutePath(searchQuery.trim() ? '/search' : '/');
                   document.getElementById('catalog')?.scrollIntoView({ behavior: 'smooth' });
@@ -2210,7 +2497,9 @@ export default function App() {
               {searchQuery.trim() && (
                 <div className="mt-3 bg-white border border-black/10 shadow-lg divide-y divide-black/10">
                   {filteredProducts.slice(0, 5).length === 0 ? (
-                    <p className="px-4 py-3 text-xs text-[#242424]/70">No catalog pieces matched "{searchQuery}".</p>
+                    <p className="px-4 py-3 text-xs text-[#242424]/70">
+                      No catalog pieces matched "{searchQuery}".
+                    </p>
                   ) : (
                     filteredProducts.slice(0, 5).map((item) => (
                       <button
@@ -2224,10 +2513,17 @@ export default function App() {
                         className="w-full px-4 py-2.5 flex items-center justify-between gap-3 text-left hover:bg-[#F7F4ED] transition-colors"
                       >
                         <div className="flex items-center gap-3 min-w-0">
-                          <img src={item.image_url} alt={item.name} referrerPolicy="no-referrer" className="w-10 h-10 object-cover bg-[#EFECE3] shrink-0" />
+                          <img
+                            src={item.image_url}
+                            alt={item.name}
+                            referrerPolicy="no-referrer"
+                            className="w-10 h-10 object-cover bg-[#EFECE3] shrink-0"
+                          />
                           <div className="min-w-0">
                             <p className="text-xs font-semibold text-[#101010] truncate">{item.name}</p>
-                            <p className="text-[11px] text-[#242424]/70">{item.brand} · {item.subcategory}</p>
+                            <p className="text-[11px] text-[#242424]/70">
+                              {item.brand} · {item.subcategory}
+                            </p>
                           </div>
                         </div>
                         <span className="text-xs font-semibold tabular-nums text-[#101010] shrink-0">
@@ -2286,7 +2582,9 @@ export default function App() {
         )}
       </header>
 
-      <section className={`${activeTheme.heroSectionBg} ${activeTheme.heroText} border-b ${activeTheme.border} transition-colors duration-300`}>
+      <section
+        className={`${activeTheme.heroSectionBg} ${activeTheme.heroText} border-b ${activeTheme.border} transition-colors duration-300`}
+      >
         {activeTheme.heroLayout === 'centered' && (
           <div className="relative overflow-hidden">
             <img
@@ -2301,11 +2599,17 @@ export default function App() {
               </p>
               <h1
                 className="font-semibold mt-4 leading-[1.1] max-w-3xl"
-                style={{ fontFamily: activeTheme.displayFont, fontSize: 'clamp(2.4rem, 4.4vw, 3.8rem)', textWrap: 'balance' }}
+                style={{
+                  fontFamily: activeTheme.displayFont,
+                  fontSize: 'clamp(2.4rem, 4.4vw, 3.8rem)',
+                  textWrap: 'balance',
+                }}
               >
                 {settings.hero_headline}
               </h1>
-              <p className={`mt-5 text-sm leading-relaxed max-w-xl ${activeTheme.heroSubtext}`}>{settings.hero_subheadline}</p>
+              <p className={`mt-5 text-sm leading-relaxed max-w-xl ${activeTheme.heroSubtext}`}>
+                {settings.hero_subheadline}
+              </p>
               <div className="mt-8 flex flex-wrap justify-center items-center gap-4">
                 <button
                   onClick={() => document.getElementById('catalog')?.scrollIntoView({ behavior: 'smooth' })}
@@ -2314,7 +2618,9 @@ export default function App() {
                   {settings.hero_cta_label || copy.shopNow}
                 </button>
                 <a
-                  href={`https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent('Assalam-o-Alaikum AVENZO LUXE, I need shopping assistance.')}`}
+                  href={`https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(
+                    'Assalam-o-Alaikum AVENZO LUXE, I need shopping assistance.'
+                  )}`}
                   target="_blank"
                   rel="noreferrer"
                   className={`px-5 py-3.5 border ${activeTheme.heroSecondaryBorder} ${activeTheme.cardRadiusClass} text-xs font-medium inline-flex items-center gap-2 hover:bg-white/10 transition-colors whitespace-nowrap`}
@@ -2342,11 +2648,17 @@ export default function App() {
                 </p>
                 <h1
                   className="font-semibold mt-3 leading-[1.1] text-white"
-                  style={{ fontFamily: activeTheme.displayFont, fontSize: 'clamp(2.25rem, 4.2vw, 3.7rem)', textWrap: 'balance' }}
+                  style={{
+                    fontFamily: activeTheme.displayFont,
+                    fontSize: 'clamp(2.25rem, 4.2vw, 3.7rem)',
+                    textWrap: 'balance',
+                  }}
                 >
                   {settings.hero_headline}
                 </h1>
-                <p className="mt-4 text-sm text-white/80 leading-relaxed max-w-lg">{settings.hero_subheadline}</p>
+                <p className="mt-4 text-sm text-white/80 leading-relaxed max-w-lg">
+                  {settings.hero_subheadline}
+                </p>
               </div>
               <div className="flex flex-wrap items-center gap-4 shrink-0">
                 <button
@@ -2356,7 +2668,9 @@ export default function App() {
                   {settings.hero_cta_label || copy.shopNow}
                 </button>
                 <a
-                  href={`https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent('Assalam-o-Alaikum AVENZO LUXE, I need shopping assistance.')}`}
+                  href={`https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(
+                    'Assalam-o-Alaikum AVENZO LUXE, I need shopping assistance.'
+                  )}`}
                   target="_blank"
                   rel="noreferrer"
                   className={`px-5 py-3.5 border border-white/30 text-white ${activeTheme.cardRadiusClass} text-xs font-medium inline-flex items-center gap-2 hover:bg-white/10 transition-colors whitespace-nowrap`}
@@ -2376,11 +2690,17 @@ export default function App() {
               </p>
               <h1
                 className="font-semibold leading-[1.12]"
-                style={{ fontFamily: activeTheme.displayFont, fontSize: 'clamp(2.2rem, 3.9vw, 3.4rem)', textWrap: 'balance' }}
+                style={{
+                  fontFamily: activeTheme.displayFont,
+                  fontSize: 'clamp(2.2rem, 3.9vw, 3.4rem)',
+                  textWrap: 'balance',
+                }}
               >
                 {settings.hero_headline}
               </h1>
-              <p className={`text-sm leading-relaxed max-w-md ${activeTheme.heroSubtext}`}>{settings.hero_subheadline}</p>
+              <p className={`text-sm leading-relaxed max-w-md ${activeTheme.heroSubtext}`}>
+                {settings.hero_subheadline}
+              </p>
               <div className="pt-2 flex flex-wrap items-center gap-4">
                 <button
                   onClick={() => document.getElementById('catalog')?.scrollIntoView({ behavior: 'smooth' })}
@@ -2389,7 +2709,9 @@ export default function App() {
                   {settings.hero_cta_label || copy.shopNow}
                 </button>
                 <a
-                  href={`https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent('Assalam-o-Alaikum AVENZO LUXE, I need shopping assistance.')}`}
+                  href={`https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(
+                    'Assalam-o-Alaikum AVENZO LUXE, I need shopping assistance.'
+                  )}`}
                   target="_blank"
                   rel="noreferrer"
                   className={`px-5 py-3.5 border ${activeTheme.heroSecondaryBorder} ${activeTheme.cardRadiusClass} text-xs font-medium inline-flex items-center gap-2 hover:bg-white/10 transition-colors whitespace-nowrap`}
@@ -2425,11 +2747,17 @@ export default function App() {
               </p>
               <h1
                 className="font-semibold mt-4 leading-[1.12] max-w-xl"
-                style={{ fontFamily: activeTheme.displayFont, fontSize: 'clamp(2.25rem, 4vw, 3.5rem)', textWrap: 'balance' }}
+                style={{
+                  fontFamily: activeTheme.displayFont,
+                  fontSize: 'clamp(2.25rem, 4vw, 3.5rem)',
+                  textWrap: 'balance',
+                }}
               >
                 {settings.hero_headline}
               </h1>
-              <p className={`mt-5 text-sm leading-relaxed max-w-md ${activeTheme.heroSubtext}`}>{settings.hero_subheadline}</p>
+              <p className={`mt-5 text-sm leading-relaxed max-w-md ${activeTheme.heroSubtext}`}>
+                {settings.hero_subheadline}
+              </p>
               <div className="mt-8 flex flex-wrap items-center gap-4">
                 <button
                   onClick={() => document.getElementById('catalog')?.scrollIntoView({ behavior: 'smooth' })}
@@ -2438,7 +2766,9 @@ export default function App() {
                   {settings.hero_cta_label || copy.shopNow}
                 </button>
                 <a
-                  href={`https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent('Assalam-o-Alaikum AVENZO LUXE, I need shopping assistance.')}`}
+                  href={`https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(
+                    'Assalam-o-Alaikum AVENZO LUXE, I need shopping assistance.'
+                  )}`}
                   target="_blank"
                   rel="noreferrer"
                   className={`px-5 py-3.5 border ${activeTheme.heroSecondaryBorder} ${activeTheme.cardRadiusClass} text-xs font-medium inline-flex items-center gap-2 hover:bg-white/10 transition-colors whitespace-nowrap`}
@@ -2476,8 +2806,13 @@ export default function App() {
           <div className="max-w-[1400px] mx-auto px-5 sm:px-8 py-12">
             <div className="flex items-end justify-between gap-4 mb-6">
               <div>
-                <p className={`text-xs uppercase tracking-[0.2em] ${activeTheme.accentLabelText}`}>Departments</p>
-                <h2 style={{ fontFamily: activeTheme.displayFont }} className={`text-2xl font-semibold ${activeTheme.pageText} mt-1`}>
+                <p className={`text-xs uppercase tracking-[0.2em] ${activeTheme.accentLabelText}`}>
+                  Departments
+                </p>
+                <h2
+                  style={{ fontFamily: activeTheme.displayFont }}
+                  className={`text-2xl font-semibold ${activeTheme.pageText} mt-1`}
+                >
                   Featured Categories
                 </h2>
               </div>
@@ -2533,7 +2868,10 @@ export default function App() {
       )}
 
       <section id="catalog" className="max-w-[1400px] mx-auto w-full px-5 sm:px-8 py-14 flex-1">
-        <nav aria-label="Breadcrumb" className="mb-4 flex flex-wrap items-center gap-2 text-xs text-[#242424]/70">
+        <nav
+          aria-label="Breadcrumb"
+          className="mb-4 flex flex-wrap items-center gap-2 text-xs text-[#242424]/70"
+        >
           <button
             type="button"
             onClick={() => {
@@ -2550,7 +2888,11 @@ export default function App() {
           <button
             type="button"
             onClick={() => setSelectedCategory('all')}
-            className={selectedCategory === 'all' && selectedBrand === 'all' ? 'font-semibold text-[#101010]' : 'hover:text-[#101010]'}
+            className={
+              selectedCategory === 'all' && selectedBrand === 'all'
+                ? 'font-semibold text-[#101010]'
+                : 'hover:text-[#101010]'
+            }
           >
             Collections
           </button>
@@ -2583,9 +2925,12 @@ export default function App() {
         {searchQuery.trim() && (
           <div className="mb-5 bg-white border border-[#D6AD55]/40 px-5 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
             <div>
-              <span className="uppercase tracking-wider text-[10px] text-[#9E7823] font-semibold">Search Results</span>
+              <span className="uppercase tracking-wider text-[10px] text-[#9E7823] font-semibold">
+                Search Results
+              </span>
               <p className="text-[#101010] font-medium mt-0.5">
-                Showing {filteredProducts.length} curated piece{filteredProducts.length === 1 ? '' : 's'} matching "{searchQuery}"
+                Showing {filteredProducts.length} curated piece
+                {filteredProducts.length === 1 ? '' : 's'} matching "{searchQuery}"
               </p>
             </div>
             <button
@@ -2602,10 +2947,17 @@ export default function App() {
           </div>
         )}
 
-        <div className={`flex flex-col md:flex-row md:items-end justify-between gap-6 border-b ${activeTheme.border} pb-6`}>
+        <div
+          className={`flex flex-col md:flex-row md:items-end justify-between gap-6 border-b ${activeTheme.border} pb-6`}
+        >
           <div>
-            <p className={`text-xs uppercase tracking-[0.2em] ${activeTheme.accentLabelText}`}>Curated Archive</p>
-            <h2 style={{ fontFamily: activeTheme.displayFont }} className={`text-3xl font-semibold ${activeTheme.pageText} mt-1`}>
+            <p className={`text-xs uppercase tracking-[0.2em] ${activeTheme.accentLabelText}`}>
+              Curated Archive
+            </p>
+            <h2
+              style={{ fontFamily: activeTheme.displayFont }}
+              className={`text-3xl font-semibold ${activeTheme.pageText} mt-1`}
+            >
               {selectedCategory === 'all'
                 ? copy.archiveTitle
                 : translateCategoryName(
@@ -2618,7 +2970,9 @@ export default function App() {
 
           <div className="flex flex-wrap items-center gap-3 text-xs">
             <div className="relative">
-              <Search className={`w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 ${activeTheme.mutedText}`} />
+              <Search
+                className={`w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 ${activeTheme.mutedText}`}
+              />
               <input
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
@@ -2639,7 +2993,9 @@ export default function App() {
               <option value="rating">Client Rating</option>
             </select>
 
-            <label className={`inline-flex items-center gap-1.5 px-3 py-2 border cursor-pointer select-none ${selectInputClass}`}>
+            <label
+              className={`inline-flex items-center gap-1.5 px-3 py-2 border cursor-pointer select-none ${selectInputClass}`}
+            >
               <input
                 type="checkbox"
                 checked={inStockOnly}
@@ -2649,7 +3005,9 @@ export default function App() {
               <span>{copy.inStock}</span>
             </label>
 
-            <label className={`inline-flex items-center gap-1.5 px-3 py-2 border cursor-pointer select-none ${selectInputClass}`}>
+            <label
+              className={`inline-flex items-center gap-1.5 px-3 py-2 border cursor-pointer select-none ${selectInputClass}`}
+            >
               <input
                 type="checkbox"
                 checked={discountOnly}
@@ -2726,7 +3084,11 @@ export default function App() {
             if (!activeCat || activeCat.subcategories.length === 0) return null;
             return (
               <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px]">
-                <span className={`uppercase tracking-wider ${activeTheme.accentLabelText} font-semibold mr-1`}>Subcategories:</span>
+                <span
+                  className={`uppercase tracking-wider ${activeTheme.accentLabelText} font-semibold mr-1`}
+                >
+                  Subcategories:
+                </span>
                 <button
                   type="button"
                   onClick={() => setSelectedSubcategory('all')}
@@ -2756,32 +3118,60 @@ export default function App() {
             );
           })()}
 
-        <div className={`mt-4 pt-4 border-t ${activeTheme.border} grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-xs`}>
-          <select value={selectedBrand} onChange={(e) => setSelectedBrand(e.target.value)} className={`px-3 py-2 border ${selectInputClass}`}>
+        <div
+          className={`mt-4 pt-4 border-t ${activeTheme.border} grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-xs`}
+        >
+          <select
+            value={selectedBrand}
+            onChange={(e) => setSelectedBrand(e.target.value)}
+            className={`px-3 py-2 border ${selectInputClass}`}
+          >
             <option value="all">All Brands</option>
             {availableBrands.map((b) => (
-              <option key={b} value={b}>{b}</option>
+              <option key={b} value={b}>
+                {b}
+              </option>
             ))}
           </select>
-          <select value={priceBracket} onChange={(e) => setPriceBracket(e.target.value as typeof priceBracket)} className={`px-3 py-2 border ${selectInputClass}`}>
+          <select
+            value={priceBracket}
+            onChange={(e) => setPriceBracket(e.target.value as typeof priceBracket)}
+            className={`px-3 py-2 border ${selectInputClass}`}
+          >
             <option value="all">All Price Tiers</option>
             <option value="under_35k">Under Budget (less than PKR 35k)</option>
             <option value="mid">PKR 35k – 120k</option>
             <option value="luxury">Haute Luxury (greater than PKR 120k)</option>
           </select>
-          <select value={selectedSize} onChange={(e) => setSelectedSize(e.target.value)} className={`px-3 py-2 border ${selectInputClass}`}>
+          <select
+            value={selectedSize}
+            onChange={(e) => setSelectedSize(e.target.value)}
+            className={`px-3 py-2 border ${selectInputClass}`}
+          >
             <option value="all">All Sizes</option>
             {availableSizes.map((s) => (
-              <option key={s} value={s}>{s}</option>
+              <option key={s} value={s}>
+                {s}
+              </option>
             ))}
           </select>
-          <select value={selectedColor} onChange={(e) => setSelectedColor(e.target.value)} className={`px-3 py-2 border ${selectInputClass}`}>
+          <select
+            value={selectedColor}
+            onChange={(e) => setSelectedColor(e.target.value)}
+            className={`px-3 py-2 border ${selectInputClass}`}
+          >
             <option value="all">All Colors</option>
             {availableColors.map((c) => (
-              <option key={c} value={c}>{c}</option>
+              <option key={c} value={c}>
+                {c}
+              </option>
             ))}
           </select>
-          <select value={minRating} onChange={(e) => setMinRating(Number(e.target.value))} className={`px-3 py-2 border ${selectInputClass}`}>
+          <select
+            value={minRating}
+            onChange={(e) => setMinRating(Number(e.target.value))}
+            className={`px-3 py-2 border ${selectInputClass}`}
+          >
             <option value={0}>Any Client Rating</option>
             <option value={4.5}>4.5+ Stars</option>
             <option value={4.8}>4.8+ Stars</option>
@@ -2789,13 +3179,21 @@ export default function App() {
         </div>
 
         {compareProducts.length > 0 && (
-          <div className={`mt-6 ${activeTheme.heroSectionBg} ${activeTheme.heroText} px-5 py-3 flex flex-wrap items-center justify-between gap-4 text-xs`}>
+          <div
+            className={`mt-6 ${activeTheme.heroSectionBg} ${activeTheme.heroText} px-5 py-3 flex flex-wrap items-center justify-between gap-4 text-xs`}
+          >
             <div className="flex items-center gap-3">
               <Scale className="w-4 h-4 text-[#D6AD55]" />
-              <span>Comparing {compareProducts.length} / 3 pieces: {compareProducts.map((p) => p.name).join(' · ')}</span>
+              <span>
+                Comparing {compareProducts.length} / 3 pieces:{' '}
+                {compareProducts.map((p) => p.name).join(' · ')}
+              </span>
             </div>
             <div className="flex items-center gap-3">
-              <button onClick={() => setCompareOpen(true)} className={`px-3.5 py-1.5 ${activeTheme.accentBg} ${activeTheme.accentText} font-semibold`}>
+              <button
+                onClick={() => setCompareOpen(true)}
+                className={`px-3.5 py-1.5 ${activeTheme.accentBg} ${activeTheme.accentText} font-semibold`}
+              >
                 View Comparison
               </button>
               <button onClick={() => setCompareIds([])} className="opacity-70 hover:opacity-100">
@@ -2808,12 +3206,19 @@ export default function App() {
         {loadingStore ? (
           <div className="mt-8 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-8">
             {Array.from({ length: 6 }).map((_, idx) => (
-              <div key={idx} className={`${activeTheme.surfaceBg} border ${activeTheme.border} h-96 animate-pulse`} />
+              <div
+                key={idx}
+                className={`${activeTheme.surfaceBg} border ${activeTheme.border} h-96 animate-pulse`}
+              />
             ))}
           </div>
         ) : products.length === 0 ? (
-          <div className={`mt-12 ${activeTheme.surfaceBg} ${activeTheme.cardRadiusClass} border ${activeTheme.border} p-12 text-center space-y-3`}>
-            <p className={`text-xs uppercase tracking-[0.2em] ${activeTheme.accentLabelText}`}>Catalog Archive Ready</p>
+          <div
+            className={`mt-12 ${activeTheme.surfaceBg} ${activeTheme.cardRadiusClass} border ${activeTheme.border} p-12 text-center space-y-3`}
+          >
+            <p className={`text-xs uppercase tracking-[0.2em] ${activeTheme.accentLabelText}`}>
+              Catalog Archive Ready
+            </p>
             <p style={{ fontFamily: activeTheme.displayFont }} className={`text-2xl ${activeTheme.pageText}`}>
               No Products Published Yet
             </p>
@@ -2822,9 +3227,15 @@ export default function App() {
             </p>
           </div>
         ) : filteredProducts.length === 0 ? (
-          <div className={`mt-12 ${activeTheme.surfaceBg} border ${activeTheme.border} p-12 text-center space-y-3`}>
-            <p style={{ fontFamily: activeTheme.displayFont }} className={`text-xl ${activeTheme.pageText}`}>No matching pieces found.</p>
-            <p className={`text-xs ${activeTheme.mutedText}`}>Adjust your category or filter criteria to explore the full collection.</p>
+          <div
+            className={`mt-12 ${activeTheme.surfaceBg} border ${activeTheme.border} p-12 text-center space-y-3`}
+          >
+            <p style={{ fontFamily: activeTheme.displayFont }} className={`text-xl ${activeTheme.pageText}`}>
+              No matching pieces found.
+            </p>
+            <p className={`text-xs ${activeTheme.mutedText}`}>
+              Adjust your category or filter criteria to explore the full collection.
+            </p>
             <button
               onClick={() => {
                 setSelectedCategory('all');
@@ -2868,12 +3279,16 @@ export default function App() {
                     </div>
 
                     <div className="p-5">
-                      <div className={`flex items-center justify-between gap-2 text-[11px] ${activeTheme.mutedText}`}>
+                      <div
+                        className={`flex items-center justify-between gap-2 text-[11px] ${activeTheme.mutedText}`}
+                      >
                         <span className="uppercase tracking-wider truncate">
                           {product.brand} · {product.subcategory}
                         </span>
                         {product.badge !== 'None' && (
-                          <span className={`${activeTheme.accentLabelText} font-semibold shrink-0`}>{product.badge}</span>
+                          <span className={`${activeTheme.accentLabelText} font-semibold shrink-0`}>
+                            {product.badge}
+                          </span>
                         )}
                       </div>
 
@@ -2900,7 +3315,14 @@ export default function App() {
                   <div className={`px-5 pb-5 pt-2 flex items-center gap-1.5 border-t ${activeTheme.border}`}>
                     <button
                       disabled={product.stock <= 0}
-                      onClick={() => addToCart(product, product.sizes[0] || 'Standard', product.colors[0] || 'Signature', false)}
+                      onClick={() =>
+                        addToCart(
+                          product,
+                          product.sizes[0] || 'Standard',
+                          product.colors[0] || 'Signature',
+                          false
+                        )
+                      }
                       className={`flex-1 py-2.5 px-3 ${activeTheme.ctaBg} ${activeTheme.ctaText} ${activeTheme.cardRadiusClass} text-xs font-medium disabled:opacity-40 transition-colors`}
                     >
                       {product.stock > 0 ? copy.addToBag : 'Out of Stock'}
@@ -2917,7 +3339,9 @@ export default function App() {
                       onClick={() => toggleWishlist(product.id)}
                       aria-label="Save to wishlist"
                       className={`p-2.5 border ${activeTheme.cardRadiusClass} transition-colors ${
-                        wishlisted ? `border-[#D6AD55] ${activeTheme.accentLabelText}` : `${activeTheme.border} ${activeTheme.pageText}`
+                        wishlisted
+                          ? `border-[#D6AD55] ${activeTheme.accentLabelText}`
+                          : `${activeTheme.border} ${activeTheme.pageText}`
                       }`}
                     >
                       <Heart className={`w-4 h-4 ${wishlisted ? 'fill-[#D6AD55]' : ''}`} />
@@ -2926,7 +3350,9 @@ export default function App() {
                       onClick={() => toggleCompare(product)}
                       aria-label="Compare product"
                       className={`p-2.5 border ${activeTheme.cardRadiusClass} transition-colors ${
-                        compared ? `${activeTheme.ctaBg} ${activeTheme.ctaText} border-transparent` : `${activeTheme.border} ${activeTheme.pageText}`
+                        compared
+                          ? `${activeTheme.ctaBg} ${activeTheme.ctaText} border-transparent`
+                          : `${activeTheme.border} ${activeTheme.pageText}`
                       }`}
                     >
                       <Scale className="w-4 h-4" />
@@ -2973,8 +3399,13 @@ export default function App() {
             <div key={sec.facet} className={`mt-14 pt-8 border-t ${activeTheme.border}`}>
               <div className="flex items-end justify-between mb-4 gap-4">
                 <div>
-                  <p className={`text-xs uppercase tracking-[0.2em] ${activeTheme.accentLabelText}`}>{sec.eyebrow}</p>
-                  <h3 style={{ fontFamily: activeTheme.displayFont }} className={`text-xl font-semibold ${activeTheme.pageText} mt-0.5`}>
+                  <p className={`text-xs uppercase tracking-[0.2em] ${activeTheme.accentLabelText}`}>
+                    {sec.eyebrow}
+                  </p>
+                  <h3
+                    style={{ fontFamily: activeTheme.displayFont }}
+                    className={`text-xl font-semibold ${activeTheme.pageText} mt-0.5`}
+                  >
                     {sec.title}
                   </h3>
                 </div>
@@ -2997,10 +3428,19 @@ export default function App() {
                     className={`${activeTheme.surfaceBg} ${activeTheme.cardRadiusClass} border ${activeTheme.border} p-3 text-left hover:border-[#D6AD55] transition-colors`}
                   >
                     <div className={`aspect-[4/3] ${activeTheme.surfaceAltBg} overflow-hidden mb-2.5`}>
-                      <img src={p.image_url} alt={p.name} referrerPolicy="no-referrer" className="w-full h-full object-cover" />
+                      <img
+                        src={p.image_url}
+                        alt={p.name}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover"
+                      />
                     </div>
-                    <p className={`text-[10px] uppercase tracking-wider ${activeTheme.mutedText}`}>{p.brand}</p>
-                    <p className={`font-product text-xs font-semibold truncate mt-0.5 ${activeTheme.pageText}`}>{p.name}</p>
+                    <p className={`text-[10px] uppercase tracking-wider ${activeTheme.mutedText}`}>
+                      {p.brand}
+                    </p>
+                    <p className={`font-product text-xs font-semibold truncate mt-0.5 ${activeTheme.pageText}`}>
+                      {p.name}
+                    </p>
                     <div className="mt-1 flex items-baseline gap-2 tabular-nums">
                       <span className={`text-xs ${activeTheme.pageText} font-semibold`}>
                         {formatMoney(p.selling_price_pkr, currency, settings)}
@@ -3019,7 +3459,10 @@ export default function App() {
 
         {settings.homepage_sections?.recently_viewed !== false && recentlyViewedProducts.length > 0 && (
           <div className={`mt-14 pt-8 border-t ${activeTheme.border}`}>
-            <h3 style={{ fontFamily: activeTheme.displayFont }} className={`text-xl font-semibold ${activeTheme.pageText} mb-4`}>
+            <h3
+              style={{ fontFamily: activeTheme.displayFont }}
+              className={`text-xl font-semibold ${activeTheme.pageText} mb-4`}
+            >
               Recently Viewed
             </h3>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
@@ -3029,9 +3472,16 @@ export default function App() {
                   onClick={() => openProduct(p)}
                   className={`${activeTheme.surfaceBg} ${activeTheme.cardRadiusClass} border ${activeTheme.border} p-3 text-left flex items-center gap-3 hover:border-[#D6AD55]`}
                 >
-                  <img src={p.image_url} alt={p.name} referrerPolicy="no-referrer" className="w-14 h-14 object-cover shrink-0" />
+                  <img
+                    src={p.image_url}
+                    alt={p.name}
+                    referrerPolicy="no-referrer"
+                    className="w-14 h-14 object-cover shrink-0"
+                  />
                   <div className="min-w-0">
-                    <p className={`font-product text-xs font-semibold truncate ${activeTheme.pageText}`}>{p.name}</p>
+                    <p className={`font-product text-xs font-semibold truncate ${activeTheme.pageText}`}>
+                      {p.name}
+                    </p>
                     <p className={`text-[11px] ${activeTheme.mutedText} tabular-nums mt-0.5`}>
                       {formatMoney(p.selling_price_pkr, currency, settings)}
                     </p>
@@ -3045,7 +3495,10 @@ export default function App() {
         {settings.homepage_sections?.recommendations !== false && recommendedProducts.length > 0 && (
           <div className={`mt-14 pt-8 border-t ${activeTheme.border}`}>
             <div className="flex items-center justify-between mb-4">
-              <h3 style={{ fontFamily: activeTheme.displayFont }} className={`text-xl font-semibold ${activeTheme.pageText}`}>
+              <h3
+                style={{ fontFamily: activeTheme.displayFont }}
+                className={`text-xl font-semibold ${activeTheme.pageText}`}
+              >
                 Curated For You
               </h3>
               <span className={`text-xs ${activeTheme.accentLabelText}`}>Atelier Recommendations</span>
@@ -3058,10 +3511,19 @@ export default function App() {
                   className={`${activeTheme.surfaceBg} ${activeTheme.cardRadiusClass} border ${activeTheme.border} p-3 text-left hover:border-[#D6AD55] transition-colors`}
                 >
                   <div className={`aspect-[4/3] ${activeTheme.surfaceAltBg} overflow-hidden mb-2.5`}>
-                    <img src={p.image_url} alt={p.name} referrerPolicy="no-referrer" className="w-full h-full object-cover" />
+                    <img
+                      src={p.image_url}
+                      alt={p.name}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
                   </div>
-                  <p className={`text-[10px] uppercase tracking-wider ${activeTheme.mutedText}`}>{p.brand}</p>
-                  <p className={`font-product text-xs font-semibold truncate mt-0.5 ${activeTheme.pageText}`}>{p.name}</p>
+                  <p className={`text-[10px] uppercase tracking-wider ${activeTheme.mutedText}`}>
+                    {p.brand}
+                  </p>
+                  <p className={`font-product text-xs font-semibold truncate mt-0.5 ${activeTheme.pageText}`}>
+                    {p.name}
+                  </p>
                   <p className={`text-xs ${activeTheme.accentLabelText} font-medium tabular-nums mt-1`}>
                     {formatMoney(p.selling_price_pkr, currency, settings)}
                   </p>
@@ -3073,8 +3535,13 @@ export default function App() {
 
         {settings.homepage_sections?.brands !== false && availableBrands.length > 0 && (
           <div id="brands-directory" className={`mt-14 pt-8 border-t ${activeTheme.border}`}>
-            <p className={`text-xs uppercase tracking-[0.2em] ${activeTheme.accentLabelText}`}>House Signatures</p>
-            <h3 style={{ fontFamily: activeTheme.displayFont }} className={`text-xl font-semibold ${activeTheme.pageText} mt-1 mb-4`}>
+            <p className={`text-xs uppercase tracking-[0.2em] ${activeTheme.accentLabelText}`}>
+              House Signatures
+            </p>
+            <h3
+              style={{ fontFamily: activeTheme.displayFont }}
+              className={`text-xl font-semibold ${activeTheme.pageText} mt-1 mb-4`}
+            >
               Maison Brands
             </h3>
             <div className="flex flex-wrap gap-2">
@@ -3102,22 +3569,47 @@ export default function App() {
           <div className={`mt-14 pt-8 border-t ${activeTheme.border}`}>
             <div className="flex items-center justify-between mb-4">
               <div>
-                <p className={`text-xs uppercase tracking-[0.2em] ${activeTheme.accentLabelText}`}>@AvenzoLuxe</p>
-                <h3 style={{ fontFamily: activeTheme.displayFont }} className={`text-xl font-semibold ${activeTheme.pageText} mt-0.5`}>
+                <p className={`text-xs uppercase tracking-[0.2em] ${activeTheme.accentLabelText}`}>
+                  @AvenzoLuxe
+                </p>
+                <h3
+                  style={{ fontFamily: activeTheme.displayFont }}
+                  className={`text-xl font-semibold ${activeTheme.pageText} mt-0.5`}
+                >
                   Editorial Lookbook Gallery
                 </h3>
               </div>
             </div>
             <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
               {[
-                { img: '/src/assets/images/hero_avenzo_editorial_1795877455509.jpg', cap: 'Lahore & Geneva Capsule' },
-                { img: '/src/assets/images/product_obsidian_audio_1795879473962.jpg', cap: 'Anodized Acoustics' },
-                { img: '/src/assets/images/product_gold_elixir_1795879474892.jpg', cap: '24K Saffron Ritual' },
-                { img: '/src/assets/images/product_travertine_candle_1795879474811.jpg', cap: 'Travertine Sanctuary' },
+                {
+                  img: '/src/assets/images/hero_avenzo_editorial_1795877455509.jpg',
+                  cap: 'Lahore & Geneva Capsule',
+                },
+                {
+                  img: '/src/assets/images/product_obsidian_audio_1795879473962.jpg',
+                  cap: 'Anodized Acoustics',
+                },
+                {
+                  img: '/src/assets/images/product_gold_elixir_1795879474892.jpg',
+                  cap: '24K Saffron Ritual',
+                },
+                {
+                  img: '/src/assets/images/product_travertine_candle_1795879474811.jpg',
+                  cap: 'Travertine Sanctuary',
+                },
               ].map((item) => (
-                <div key={item.cap} className={`${activeTheme.surfaceBg} ${activeTheme.cardRadiusClass} border ${activeTheme.border} overflow-hidden`}>
+                <div
+                  key={item.cap}
+                  className={`${activeTheme.surfaceBg} ${activeTheme.cardRadiusClass} border ${activeTheme.border} overflow-hidden`}
+                >
                   <div className="aspect-[4/3] overflow-hidden">
-                    <img src={item.img} alt={item.cap} referrerPolicy="no-referrer" className="w-full h-full object-cover" />
+                    <img
+                      src={item.img}
+                      alt={item.cap}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
                   </div>
                   <p className={`px-3 py-2 text-[11px] font-medium ${activeTheme.mutedText}`}>{item.cap}</p>
                 </div>
@@ -3127,8 +3619,11 @@ export default function App() {
         )}
       </section>
 
-      {(settings.homepage_sections?.benefits !== false || settings.homepage_sections?.reviews !== false) && (
-        <section className={`${activeTheme.darkBandBg} ${activeTheme.darkBandText} border-t ${activeTheme.border}`}>
+      {(settings.homepage_sections?.benefits !== false ||
+        settings.homepage_sections?.reviews !== false) && (
+        <section
+          className={`${activeTheme.darkBandBg} ${activeTheme.darkBandText} border-t ${activeTheme.border}`}
+        >
           <div className="max-w-[1400px] mx-auto px-5 sm:px-8 py-14 space-y-10">
             {settings.homepage_sections?.benefits !== false && (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6 border-b border-white/10 pb-10 text-xs">
@@ -3165,10 +3660,15 @@ export default function App() {
 
             {settings.homepage_sections?.reviews !== false && (
               <div>
-                <p className="text-xs uppercase tracking-[0.2em] text-[#D6AD55]">Verified Client Impressions</p>
+                <p className="text-xs uppercase tracking-[0.2em] text-[#D6AD55]">
+                  Verified Client Impressions
+                </p>
                 <div className="mt-5 grid grid-cols-1 md:grid-cols-3 gap-6">
                   {reviews.slice(0, 3).map((r) => (
-                    <div key={r.id} className={`${activeTheme.darkBandCardBg} ${activeTheme.cardRadiusClass} border border-white/10 p-6 text-xs space-y-3`}>
+                    <div
+                      key={r.id}
+                      className={`${activeTheme.darkBandCardBg} ${activeTheme.cardRadiusClass} border border-white/10 p-6 text-xs space-y-3`}
+                    >
                       <div className="flex items-center justify-between text-[#D6AD55]">
                         <span className="inline-flex items-center gap-1 tabular-nums">
                           <Star className="w-3.5 h-3.5 fill-[#D6AD55]" /> {r.rating}.0
@@ -3186,7 +3686,9 @@ export default function App() {
         </section>
       )}
 
-      <footer className={`${activeTheme.footerBg} border-t ${activeTheme.border} text-xs ${activeTheme.mutedText}`}>
+      <footer
+        className={`${activeTheme.footerBg} border-t ${activeTheme.border} text-xs ${activeTheme.mutedText}`}
+      >
         <div className="max-w-[1400px] mx-auto px-5 sm:px-8 py-12 grid grid-cols-1 md:grid-cols-4 gap-8">
           <div className="space-y-3">
             <BrandMark inverted={activeTheme.isDark} />
@@ -3194,7 +3696,9 @@ export default function App() {
               Beyond Luxury. Beyond Style. Flagship luxury e-commerce destination serving clients across Pakistan in PKR.
             </p>
             <a
-              href={`https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent('Assalam-o-Alaikum AVENZO LUXE Concierge')}`}
+              href={`https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(
+                'Assalam-o-Alaikum AVENZO LUXE Concierge'
+              )}`}
               target="_blank"
               rel="noreferrer"
               className={`inline-flex items-center gap-2 px-3.5 py-2 border ${activeTheme.border} ${activeTheme.pageText} font-medium`}
@@ -3204,7 +3708,9 @@ export default function App() {
           </div>
 
           <div className="space-y-2">
-            <h4 className={`font-semibold ${activeTheme.pageText} uppercase tracking-wider text-[11px]`}>Maison & Support</h4>
+            <h4 className={`font-semibold ${activeTheme.pageText} uppercase tracking-wider text-[11px]`}>
+              Maison & Support
+            </h4>
             <ul className="space-y-1.5">
               <li>
                 <button onClick={() => setInfoPage('about')} className="hover:opacity-100">
@@ -3240,7 +3746,9 @@ export default function App() {
           </div>
 
           <div className="space-y-2">
-            <h4 className={`font-semibold ${activeTheme.pageText} uppercase tracking-wider text-[11px]`}>Legal & Policies</h4>
+            <h4 className={`font-semibold ${activeTheme.pageText} uppercase tracking-wider text-[11px]`}>
+              Legal & Policies
+            </h4>
             <ul className="space-y-1.5">
               <li>
                 <button onClick={() => setInfoPage('shipping')} className="hover:opacity-100">
@@ -3271,7 +3779,9 @@ export default function App() {
           </div>
 
           <div className="space-y-3">
-            <h4 className={`font-semibold ${activeTheme.pageText} uppercase tracking-wider text-[11px]`}>Private Dispatch List</h4>
+            <h4 className={`font-semibold ${activeTheme.pageText} uppercase tracking-wider text-[11px]`}>
+              Private Dispatch List
+            </h4>
             <p>Receive private invitations for numbered horology releases and seasonal edits.</p>
             <form onSubmit={handleNewsletter} className="flex gap-2">
               <input
@@ -3282,14 +3792,19 @@ export default function App() {
                 placeholder="Email address"
                 className={`flex-1 border px-3 py-2 focus:outline-none ${selectInputClass}`}
               />
-              <button type="submit" className={`px-4 py-2 ${activeTheme.ctaBg} ${activeTheme.ctaText} font-medium`}>
+              <button
+                type="submit"
+                className={`px-4 py-2 ${activeTheme.ctaBg} ${activeTheme.ctaText} font-medium`}
+              >
                 Join
               </button>
             </form>
             {newsletterMsg && <p className="text-emerald-600">{newsletterMsg}</p>}
           </div>
         </div>
-        <div className={`border-t ${activeTheme.border} px-5 sm:px-8 py-4 max-w-[1400px] mx-auto flex flex-wrap items-center justify-between gap-4 text-[11px]`}>
+        <div
+          className={`border-t ${activeTheme.border} px-5 sm:px-8 py-4 max-w-[1400px] mx-auto flex flex-wrap items-center justify-between gap-4 text-[11px]`}
+        >
           <span>© 2026 AVENZO LUXE. All rights reserved.</span>
           <div className="flex flex-wrap items-center gap-4">
             <button
@@ -3299,18 +3814,22 @@ export default function App() {
             >
               Daily Style #{activeTheme.index + 1}/20 · {activeTheme.name}
             </button>
-            <button
-              onClick={() => {
-                if (user?.role === 'super_admin' || user?.role === 'staff') {
-                  setViewMode('admin');
-                } else {
-                  setAuthOpen(true);
-                }
-              }}
-              className={`${activeTheme.pageText} underline`}
-            >
-              {user?.role === 'super_admin' || user?.role === 'staff' ? 'Open Admin Dashboard' : 'Executive & Owner Portal'}
-            </button>
+
+            {showAdminButton && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (isPrivilegedStaff && authToken) {
+                    setViewMode('admin');
+                  } else {
+                    setAuthOpen(true);
+                  }
+                }}
+                className={`${activeTheme.pageText} underline font-medium`}
+              >
+                Admin Dashboard
+              </button>
+            )}
           </div>
         </div>
       </footer>
@@ -3341,7 +3860,9 @@ export default function App() {
       )}
 
       <a
-        href={`https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent('Assalam-o-Alaikum AVENZO LUXE, I would like assistance with an order.')}`}
+        href={`https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(
+          'Assalam-o-Alaikum AVENZO LUXE, I would like assistance with an order.'
+        )}`}
         target="_blank"
         rel="noreferrer"
         aria-label="Chat with AVENZO LUXE on WhatsApp"
@@ -3401,7 +3922,9 @@ export default function App() {
                     <X className="w-4 h-4" />
                   </button>
                 </div>
-                <h3 className="font-display text-xl font-semibold text-[#101010]">{quickViewProduct.name}</h3>
+                <h3 className="font-display text-xl font-semibold text-[#101010]">
+                  {quickViewProduct.name}
+                </h3>
                 <div className="flex items-baseline gap-2.5 tabular-nums">
                   <span className="text-base font-semibold text-[#101010]">
                     {formatMoney(quickViewProduct.selling_price_pkr, currency, settings)}
@@ -3412,16 +3935,23 @@ export default function App() {
                     </span>
                   )}
                 </div>
-                <p className="text-xs text-[#242424]/80 leading-relaxed line-clamp-3">{quickViewProduct.description}</p>
-                <p className="text-[11px] text-[#242424]/70">
-                  Status: {quickViewProduct.stock > 0 ? `${quickViewProduct.stock} available` : 'Out of Stock'} · Sizes:{' '}
-                  {quickViewProduct.sizes.join(', ')}
+                <p className="text-xs text-[#242424]/80 leading-relaxed line-clamp-3">
+                  {quickViewProduct.description}
                 </p>
-                {canSeeSupplierSku && (quickViewProduct as Product & { supplier_sku?: string }).supplier_sku && (
-                  <p className="text-[11px] font-mono text-[#9E7823]">
-                    Original Code: {(quickViewProduct as Product & { supplier_sku?: string }).supplier_sku}
-                  </p>
-                )}
+                <p className="text-[11px] text-[#242424]/70">
+                  Status:{' '}
+                  {quickViewProduct.stock > 0
+                    ? `${quickViewProduct.stock} available`
+                    : 'Out of Stock'}{' '}
+                  · Sizes: {quickViewProduct.sizes.join(', ')}
+                </p>
+                {canSeeSupplierSku &&
+                  (quickViewProduct as Product & { supplier_sku?: string }).supplier_sku && (
+                    <p className="text-[11px] font-mono text-[#9E7823]">
+                      Original Code:{' '}
+                      {(quickViewProduct as Product & { supplier_sku?: string }).supplier_sku}
+                    </p>
+                  )}
               </div>
               <div className="space-y-2">
                 <button
@@ -3488,7 +4018,7 @@ export default function App() {
         onAuthenticated={(token, nextUser) => {
           setAuthToken(token);
           setUser(nextUser);
-          if (nextUser.role === 'super_admin') {
+          if (nextUser.role === 'super_admin' || nextUser.role === 'staff') {
             setAuthOpen(false);
             setViewMode('admin');
           }
@@ -3519,10 +4049,16 @@ export default function App() {
       />
 
       {wishlistOpen && (
-        <div className="fixed inset-0 z-50 flex justify-end bg-black/60" role="dialog" aria-modal="true">
+        <div
+          className="fixed inset-0 z-50 flex justify-end bg-black/60"
+          role="dialog"
+          aria-modal="true"
+        >
           <div className="w-full max-w-md bg-white text-[#101010] h-full flex flex-col p-6 shadow-2xl">
             <div className="flex items-center justify-between border-b border-black/10 pb-4">
-              <h2 className="font-display text-xl font-semibold">Saved Wishlist ({wishlistProducts.length})</h2>
+              <h2 className="font-display text-xl font-semibold">
+                Saved Wishlist ({wishlistProducts.length})
+              </h2>
               <button onClick={() => setWishlistOpen(false)} className="p-2 hover:bg-[#F7F4ED]">
                 <X className="w-4 h-4" />
               </button>
@@ -3532,22 +4068,40 @@ export default function App() {
                 <p className="text-xs text-[#242424]/70">No items saved yet.</p>
               ) : (
                 wishlistProducts.map((p) => (
-                  <div key={p.id} className="flex items-center gap-3 border-b border-black/10 pb-3 text-xs">
-                    <img src={p.image_url} alt={p.name} referrerPolicy="no-referrer" className="w-16 h-16 object-cover" />
+                  <div
+                    key={p.id}
+                    className="flex items-center gap-3 border-b border-black/10 pb-3 text-xs"
+                  >
+                    <img
+                      src={p.image_url}
+                      alt={p.name}
+                      referrerPolicy="no-referrer"
+                      className="w-16 h-16 object-cover"
+                    />
                     <div className="flex-1 min-w-0">
                       <p className="font-semibold truncate">{p.name}</p>
-                      <p className="text-[#242424]/70 tabular-nums mt-0.5">{formatMoney(p.selling_price_pkr, currency, settings)}</p>
+                      <p className="text-[#242424]/70 tabular-nums mt-0.5">
+                        {formatMoney(p.selling_price_pkr, currency, settings)}
+                      </p>
                       <div className="mt-2 flex gap-2">
                         <button
                           onClick={() => {
-                            addToCart(p, p.sizes[0] || 'Standard', p.colors[0] || 'Signature', false);
+                            addToCart(
+                              p,
+                              p.sizes[0] || 'Standard',
+                              p.colors[0] || 'Signature',
+                              false
+                            );
                             setWishlistOpen(false);
                           }}
                           className="px-3 py-1 bg-[#101010] text-white"
                         >
                           Move to Bag
                         </button>
-                        <button onClick={() => toggleWishlist(p.id)} className="text-[#242424]/60 hover:text-red-700">
+                        <button
+                          onClick={() => toggleWishlist(p.id)}
+                          className="text-[#242424]/60 hover:text-red-700"
+                        >
                           Remove
                         </button>
                       </div>
@@ -3561,7 +4115,11 @@ export default function App() {
       )}
 
       {compareOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" role="dialog" aria-modal="true">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
           <div className="bg-white text-[#101010] border border-black/10 max-w-4xl w-full p-6 shadow-2xl overflow-x-auto">
             <div className="flex items-center justify-between border-b border-black/10 pb-4 mb-4">
               <h2 className="font-display text-xl font-semibold">Piece Comparison</h2>
@@ -3652,7 +4210,11 @@ export default function App() {
               </button>
             </div>
             <p className="text-xs text-[#242424]/75">
-              Homepage updates automatically every 24 hours ({settings.homepage_theme_mode === 'manual' ? 'Manual pin active in Admin' : 'Auto Daily mode active'}). Admin Dashboard stays strictly in Black, Gold & White.
+              Homepage updates automatically every 24 hours (
+              {settings.homepage_theme_mode === 'manual'
+                ? 'Manual pin active in Admin'
+                : 'Auto Daily mode active'}
+              ). Admin Dashboard stays strictly in Black, Gold & White.
             </p>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 max-h-[60vh] overflow-y-auto pr-1">
               {HOMEPAGE_THEMES.map((theme) => {
@@ -3668,7 +4230,9 @@ export default function App() {
                       window.scrollTo({ top: 0, behavior: 'smooth' });
                     }}
                     className={`p-3 text-left border transition-colors ${
-                      isActive ? 'border-[#101010] ring-2 ring-[#D6AD55] bg-[#F7F4ED]' : 'border-black/15 bg-white hover:border-[#101010]'
+                      isActive
+                        ? 'border-[#101010] ring-2 ring-[#D6AD55] bg-[#F7F4ED]'
+                        : 'border-black/15 bg-white hover:border-[#101010]'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-1 mb-1.5">
@@ -3676,9 +4240,18 @@ export default function App() {
                         Day {theme.index + 1} {isToday ? '· Today' : ''}
                       </span>
                       <span className="flex items-center gap-1">
-                        <span className="w-2.5 h-2.5 border border-black/20" style={{ backgroundColor: theme.swatchPrimary }} />
-                        <span className="w-2.5 h-2.5 border border-black/20" style={{ backgroundColor: theme.swatchSurface }} />
-                        <span className="w-2.5 h-2.5 border border-black/20" style={{ backgroundColor: theme.swatchAccent }} />
+                        <span
+                          className="w-2.5 h-2.5 border border-black/20"
+                          style={{ backgroundColor: theme.swatchPrimary }}
+                        />
+                        <span
+                          className="w-2.5 h-2.5 border border-black/20"
+                          style={{ backgroundColor: theme.swatchSurface }}
+                        />
+                        <span
+                          className="w-2.5 h-2.5 border border-black/20"
+                          style={{ backgroundColor: theme.swatchAccent }}
+                        />
                       </span>
                     </div>
                     <p className="text-xs font-semibold text-[#101010] truncate">{theme.name}</p>
@@ -3698,7 +4271,9 @@ export default function App() {
               >
                 Reset to Scheduled Mode
               </button>
-              <span className="text-[#242424]/65">Currently showing: #{activeTheme.index + 1} {activeTheme.name}</span>
+              <span className="text-[#242424]/65">
+                Currently showing: #{activeTheme.index + 1} {activeTheme.name}
+              </span>
             </div>
           </div>
         </div>
