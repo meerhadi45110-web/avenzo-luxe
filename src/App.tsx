@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ChevronDown,
   Eye,
@@ -1379,7 +1379,6 @@ export default function App() {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [viewMode, setViewMode] = useState<'storefront' | 'admin'>('storefront');
 
-  // Hidden owner/admin button toggle: stays hidden for customers; toggleable by owner via Ctrl+Shift+A
   const [ownerButtonUnlocked, setOwnerButtonUnlocked] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     return window.localStorage.getItem(ADMIN_UNLOCK_STORAGE_KEY) === 'true';
@@ -1447,7 +1446,7 @@ export default function App() {
   const addFutureProducts = useCallback(
     (newItems: Array<Partial<Product> & { name: string; selling_price_pkr: number }>) => {
       if (!Array.isArray(newItems) || newItems.length === 0) return;
-      setProducts((prev) => {
+      setProducts((prev: Product[]) => {
         const maxId = Math.max(63, ...prev.map((p) => Number(p.id) || 0));
         let nextId = maxId + 1;
         const normalized = newItems.map((item) => normalizeAddedProduct(item, nextId++));
@@ -1972,6 +1971,19 @@ export default function App() {
     });
   }
 
+  const handleSaveProduct = useCallback((saved: Product) => {
+    setProducts((prev: Product[]) => {
+      const exists = prev.some((p) => p.id === saved.id || p.sku === saved.sku);
+      return exists
+        ? prev.map((p) => (p.id === saved.id || p.sku === saved.sku ? { ...p, ...saved } : p))
+        : [...prev, saved];
+    });
+  }, []);
+
+  const handleDeleteProduct = useCallback((productId: number) => {
+    setProducts((prev: Product[]) => prev.filter((p) => p.id !== productId));
+  }, []);
+
   async function handleNewsletter(e: React.FormEvent) {
     e.preventDefault();
     const res = await safeApiFetch<{ message?: string; error?: string }>('/api/newsletter', {
@@ -1998,6 +2010,9 @@ export default function App() {
           user={user}
           authToken={authToken}
           currency={currency}
+          storefrontProducts={products}
+          onSaveProduct={handleSaveProduct}
+          onDeleteProduct={handleDeleteProduct}
           onExitAdmin={() => setViewMode('storefront')}
           onOpenAiHub={() => setAiOpen(true)}
           onSettingsUpdated={loadStorefront}
